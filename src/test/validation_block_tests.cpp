@@ -360,28 +360,29 @@ BOOST_AUTO_TEST_CASE(witness_commitment_index)
     })};
     CBlock pblock{block_template->block};
 
-    CTxOut witness;
-    witness.scriptPubKey.resize(MINIMUM_WITNESS_COMMITMENT);
-    witness.scriptPubKey[0] = OP_RETURN;
-    witness.scriptPubKey[1] = 0x24;
-    witness.scriptPubKey[2] = 0xaa;
-    witness.scriptPubKey[3] = 0x21;
-    witness.scriptPubKey[4] = 0xa9;
-    witness.scriptPubKey[5] = 0xed;
+    CScript witness_script;
+    witness_script.resize(MINIMUM_WITNESS_COMMITMENT);
+    witness_script[0] = OP_RETURN;
+    witness_script[1] = 0x24;
+    witness_script[2] = 0xaa;
+    witness_script[3] = 0x21;
+    witness_script[4] = 0xa9;
+    witness_script[5] = 0xed;
 
     // A witness larger than the minimum size is still valid
-    CTxOut min_plus_one = witness;
-    min_plus_one.scriptPubKey.resize(MINIMUM_WITNESS_COMMITMENT + 1);
+    CScript min_plus_one_script{witness_script};
+    min_plus_one_script.resize(MINIMUM_WITNESS_COMMITMENT + 1);
 
-    CTxOut invalid = witness;
-    invalid.scriptPubKey[0] = OP_VERIFY;
+    CScript invalid_script{witness_script};
+    invalid_script[0] = OP_VERIFY;
 
     CMutableTransaction txCoinbase(*pblock.vtx[0]);
-    txCoinbase.vout.resize(4);
-    txCoinbase.vout[0] = witness;
-    txCoinbase.vout[1] = witness;
-    txCoinbase.vout[2] = min_plus_one;
-    txCoinbase.vout[3] = invalid;
+    txCoinbase.vout = {
+        CTxOut{-1, witness_script},
+        CTxOut{-1, witness_script},
+        CTxOut{-1, min_plus_one_script},
+        CTxOut{-1, invalid_script},
+    };
     pblock.vtx[0] = MakeTransactionRef(std::move(txCoinbase));
 
     BOOST_CHECK_EQUAL(GetWitnessCommitmentIndex(pblock), 2);
