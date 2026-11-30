@@ -15,11 +15,11 @@
 
 COutPoint AddTestCoin(FastRandomContext& rng, CCoinsViewCache& coins_view)
 {
-    Coin new_coin;
     COutPoint outpoint{Txid::FromUint256(rng.rand256()), /*nIn=*/0};
-    new_coin.nHeight = 1;
-    new_coin.out.nValue = RandMoney(rng);
-    new_coin.out.scriptPubKey.assign(uint32_t{56}, 1);
+    const CAmount value{RandMoney(rng)};
+    CScript script;
+    script.assign(uint32_t{56}, 1);
+    Coin new_coin{CTxOut{value, script}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
     coins_view.AddCoin(outpoint, std::move(new_coin), /*possible_overwrite=*/false);
 
     return outpoint;

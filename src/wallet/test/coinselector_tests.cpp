@@ -39,8 +39,8 @@ static int nextLockTime = 0;
 static void add_coin(const CAmount& nValue, int nInput, SelectionResult& result)
 {
     CMutableTransaction tx;
-    tx.vout.resize(nInput + 1);
-    tx.vout[nInput].nValue = nValue;
+    tx.vout.resize(nInput);
+    tx.vout.emplace_back(nValue, CScript{});
     tx.nLockTime = nextLockTime++;        // so all transactions get different hashes
     COutput output(COutPoint(tx.GetHash(), nInput), tx.vout.at(nInput), /*depth=*/1, /*input_bytes=*/-1, /*solvable=*/true, /*safe=*/true, /*time=*/0, /*from_me=*/false, /*fees=*/ 0);
     OutputGroup group;
@@ -51,8 +51,8 @@ static void add_coin(const CAmount& nValue, int nInput, SelectionResult& result)
 static void add_coin(const CAmount& nValue, int nInput, SelectionResult& result, CAmount fee, CAmount long_term_fee)
 {
     CMutableTransaction tx;
-    tx.vout.resize(nInput + 1);
-    tx.vout[nInput].nValue = nValue;
+    tx.vout.resize(nInput);
+    tx.vout.emplace_back(nValue, CScript{});
     tx.nLockTime = nextLockTime++;        // so all transactions get different hashes
     std::shared_ptr<COutput> coin = std::make_shared<COutput>(COutPoint(tx.GetHash(), nInput), tx.vout.at(nInput), /*depth=*/1, /*input_bytes=*/148, /*solvable=*/true, /*safe=*/true, /*time=*/0, /*from_me=*/false, fee);
     OutputGroup group;
@@ -65,11 +65,9 @@ static void add_coin(CoinsResult& available_coins, CWallet& wallet, const CAmoun
 {
     CMutableTransaction tx;
     tx.nLockTime = nextLockTime++;        // so all transactions get different hashes
-    tx.vout.resize(nInput + 1);
-    tx.vout[nInput].nValue = nValue;
-    if (spendable) {
-        tx.vout[nInput].scriptPubKey = GetScriptForDestination(*Assert(wallet.GetNewDestination(OutputType::BECH32, "")));
-    }
+    tx.vout.resize(nInput);
+    const CScript script_pub_key{spendable ? GetScriptForDestination(*Assert(wallet.GetNewDestination(OutputType::BECH32, ""))) : CScript{}};
+    tx.vout.emplace_back(nValue, script_pub_key);
     Txid txid = tx.GetHash();
 
     LOCK(wallet.cs_wallet);
@@ -913,8 +911,7 @@ BOOST_AUTO_TEST_CASE(effective_value_test)
     const int nInput = 0;
 
     CMutableTransaction tx;
-    tx.vout.resize(1);
-    tx.vout[nInput].nValue = nValue;
+    tx.vout.emplace_back(nValue, CScript{});
 
     // standard case, pass feerate in constructor
     COutput output1(COutPoint(tx.GetHash(), nInput), tx.vout.at(nInput), /*depth=*/1, input_bytes, /*solvable=*/true, /*safe=*/true, /*time=*/0, /*from_me=*/false, feerate);

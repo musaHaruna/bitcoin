@@ -64,9 +64,7 @@ void PopulateView(const CBlock& block, CCoinsView& view, bool spent = false)
             if (spent) {
                 BOOST_CHECK(cache.SpendCoin(in.prevout));
             } else {
-                Coin coin{};
-                coin.out.nValue = 1;
-                cache.AddCoin(in.prevout, std::move(coin), /*possible_overwrite=*/true);
+                cache.AddCoin(in.prevout, Coin{CTxOut{1, CScript{}}, /*nHeightIn=*/0, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/true);
             }
         }
         txids.emplace(tx->GetHash());
@@ -200,10 +198,8 @@ BOOST_AUTO_TEST_CASE(access_non_input_coins)
     block.vtx.push_back(MakeTransactionRef(coinbase));
     CCoinsViewDB db{{.path = "", .cache_bytes = 1_MiB, .memory_only = true}, {}};
     CCoinsViewCache main_cache{&db};
-    Coin coin{};
-    coin.out.nValue = 1;
     const COutPoint outpoint{Txid::FromUint256(uint256::ZERO), 0};
-    main_cache.AddCoin(outpoint, std::move(coin), /*possible_overwrite=*/true);
+    main_cache.AddCoin(outpoint, Coin{CTxOut{1, CScript{}}, /*nHeightIn=*/0, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/true);
 
     CoinsViewOverlay view{&main_cache, MakeStartedThreadPool()};
     // The block has no non-coinbase transactions, so this fetches nothing and only creates the

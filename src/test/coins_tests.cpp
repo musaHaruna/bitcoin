@@ -171,18 +171,18 @@ void SimulationTest(CCoinsView* base, bool fake_best_block)
             }
 
             if (m_rng.randrange(5) == 0 || coin.IsSpent()) {
-                Coin newcoin;
-                newcoin.out.nValue = RandMoney(m_rng);
-                newcoin.nHeight = 1;
+                const CAmount value{RandMoney(m_rng)};
 
                 // Infrequently test adding unspendable coins.
-                if (m_rng.randrange(16) == 0 && coin.IsSpent()) {
-                    newcoin.out.scriptPubKey.assign(1 + m_rng.randbits(6), OP_RETURN);
+                const bool unspendable{m_rng.randrange(16) == 0 && coin.IsSpent()};
+                CScript script;
+                // Random sizes so we can test memory usage accounting
+                script.assign(unspendable ? 1 + m_rng.randbits(6) : m_rng.randbits(6), unspendable ? OP_RETURN : 0);
+                Coin newcoin{CTxOut{value, script}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
+                if (unspendable) {
                     BOOST_CHECK(newcoin.out.scriptPubKey.IsUnspendable());
                     added_an_unspendable_entry = true;
                 } else {
-                    // Random sizes so we can test memory usage accounting
-                    newcoin.out.scriptPubKey.assign(m_rng.randbits(6), 0);
                     (coin.IsSpent() ? added_an_entry : updated_an_entry) = true;
                     coin = newcoin;
                 }
@@ -348,9 +348,9 @@ BOOST_FIXTURE_TEST_CASE(updatecoins_simulation_test, UpdateTest)
         if (randiter % 20 < 19) {
             CMutableTransaction tx;
             tx.vin.resize(1);
-            tx.vout.resize(1);
-            tx.vout[0].nValue = i; //Keep txs unique unless intended to duplicate
-            tx.vout[0].scriptPubKey.assign(m_rng.rand32() & 0x3F, 0); // Random sizes so we can test memory usage accounting
+            CScript script;
+            script.assign(m_rng.rand32() & 0x3F, 0); // Random sizes so we can test memory usage accounting
+            tx.vout.emplace_back(i, script); // Keep txs unique unless intended to duplicate
             const int height{int(m_rng.rand32() >> 1)};
             Coin old_coin;
 
@@ -400,7 +400,7 @@ BOOST_FIXTURE_TEST_CASE(updatecoins_simulation_test, UpdateTest)
                     prevout = utxod->first;
 
                     // Construct the tx to spend the coins of prevouthash
-                    tx.vin[0].prevout = prevout;
+                    tx.vin = {CTxIn{prevout}};
                     assert(!CTransaction(tx).IsCoinBase());
                 }
                 // In this simple test coins only have two states, spent or unspent, save the unspent state to restore
@@ -609,8 +609,7 @@ static void SetCoinsValue(const CAmount value, Coin& coin)
     coin.Clear();
     assert(coin.IsSpent());
     if (value != SPENT) {
-        coin.out.nValue = value;
-        coin.nHeight = 1;
+        coin = Coin{CTxOut{value, CScript{}}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
         assert(!coin.IsSpent());
     }
 }
@@ -862,11 +861,9 @@ BOOST_AUTO_TEST_CASE(ccoins_write)
 struct FlushTest : BasicTestingSetup {
 Coin MakeCoin()
 {
-    Coin coin;
-    coin.out.nValue = m_rng.rand32();
-    coin.nHeight = m_rng.randrange(4096);
-    coin.fCoinBase = false;
-    return coin;
+    const CAmount value{m_rng.rand32()};
+    const int height{static_cast<int>(m_rng.randrange(4096))};
+    return Coin{CTxOut{value, CScript{}}, height, /*fCoinBaseIn=*/false};
 }
 
 
@@ -1082,10 +1079,8 @@ BOOST_AUTO_TEST_CASE(coins_resource_is_used)
         // The resource has preallocated a chunk, so we should have space for at several nodes without the need to allocate anything else.
         const auto usage_before = memusage::DynamicUsage(map);
 
-        COutPoint out_point{};
-        for (size_t i = 0; i < 1000; ++i) {
-            out_point.n = i;
-            map[out_point];
+        for (uint32_t i = 0; i < 1000; ++i) {
+            map[COutPoint{Txid{}, i}];
         }
         BOOST_TEST(usage_before == memusage::DynamicUsage(map));
     }

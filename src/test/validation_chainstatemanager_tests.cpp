@@ -888,10 +888,10 @@ BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_completion_hash_mismatch, Sna
     // snapshot completion to fail.
     CCoinsViewCache& ibd_coins = WITH_LOCK(::cs_main,
         return validation_chainstate.CoinsTip());
-    Coin badcoin;
-    badcoin.out.nValue = m_rng.rand32();
-    badcoin.nHeight = 1;
-    badcoin.out.scriptPubKey.assign(m_rng.randbits(6), 0);
+    const CAmount value{m_rng.rand32()};
+    CScript script;
+    script.resize(m_rng.randbits(6));
+    Coin badcoin{CTxOut{value, script}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
     Txid txid = Txid::FromUint256(m_rng.rand256());
     ibd_coins.AddCoin(COutPoint(txid, 0), std::move(badcoin), false);
 
