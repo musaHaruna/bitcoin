@@ -20,11 +20,11 @@ const std::vector<std::pair<Wtxid, CTransactionRef>> empty_extra_txn;
 BOOST_FIXTURE_TEST_SUITE(blockencodings_tests, RegTestingSetup)
 
 static CMutableTransaction BuildTransactionTestCase() {
+    CScript script_sig;
+    script_sig.resize(10);
     CMutableTransaction tx;
-    tx.vin.resize(1);
-    tx.vin[0].scriptSig.resize(10);
-    tx.vout.resize(1);
-    tx.vout[0].nValue = 42;
+    tx.vin = {CTxIn{COutPoint{}, script_sig}};
+    tx.vout = {CTxOut{42, CScript{}}};
     return tx;
 }
 

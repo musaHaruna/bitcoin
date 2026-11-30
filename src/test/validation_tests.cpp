@@ -242,10 +242,11 @@ BOOST_AUTO_TEST_CASE(block_malleation)
         // Blocks with 64-byte coinbase transactions are not considered mutated
         block.vtx.clear();
         {
+            CScript script;
+            script.resize(4);
             CMutableTransaction mtx;
-            mtx.vin.resize(1);
-            mtx.vout.resize(1);
-            mtx.vout[0].scriptPubKey.resize(4);
+            mtx.vin = {CTxIn{}};
+            mtx.vout = {CTxOut{-1, script}};
             block.vtx.push_back(MakeTransactionRef(mtx));
             block.hashMerkleRoot = block.vtx.back()->GetHash().ToUint256();
             assert(block.vtx.back()->IsCoinBase());
