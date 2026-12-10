@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -84,6 +85,199 @@ struct EncodedDoubleFormatter
 };
 
 } // namespace
+
+double ChunkConfirmStats::Bucket::Unknown() const
+{
+    return std::accumulate(unknown.begin(), unknown.end(), 0.0);
+}
+
+uint64_t ChunkConfirmStats::Cohort::Unknown() const
+{
+    return std::accumulate(unknown.begin(), unknown.end(), uint64_t{0});
+}
+
+uint64_t ChunkConfirmStats::Cohort::Active() const
+{
+    assert(Unknown() <= count);
+    return count - Unknown();
+}
+
+ChunkConfirmStats::ChunkConfirmStats(const std::vector<double>& default_buckets,
+                                   unsigned int periods, double decay_in, unsigned int scale_in)
+    : buckets{default_buckets}, decay{decay_in}, scale{scale_in},
+      m_rows(periods, std::vector<Cell>(default_buckets.size())) {}
+
+void ChunkConfirmStats::Add(Bucket& dest, const Bucket& source)
+{
+    dest.success += source.success;
+    dest.failure += source.failure;
+    for (size_t i{0}; i < NUM_CHUNK_END_REASONS; ++i) dest.unknown[i] += source.unknown[i];
+}
+
+void ChunkConfirmStats::Reset()
+{
+    m_cohorts.clear();
+    for (auto& row : m_rows) std::ranges::fill(row, Cell{});
+}
+
+unsigned int ChunkConfirmStats::NewChunk(unsigned int height, double rate)
+{
+    const unsigned int bucket = std::ranges::lower_bound(buckets, rate) - buckets.begin();
+    auto& cohort = m_cohorts[height][bucket];
+    ++cohort.count;
+    cohort.fee_sum += rate;
+    return bucket;
+}
+
+bool ChunkConfirmStats::EndChunk(unsigned int birth, unsigned int height, unsigned int bucket,
+                                 double rate, MemPoolChunkEndReason reason)
+{
+    const auto start = m_cohorts.find(birth);
+    if (start == m_cohorts.end()) return false; // All targets already resolved.
+    auto& cohort = start->second.at(bucket);
+    assert(height >= birth);
+    assert(cohort.Active() > 0);
+    bool recorded{false};
+    if (height > birth && reason == MemPoolChunkEndReason::CONFIRMED) {
+        // A known confirmation already meets every target at least this long.
+        // Shorter targets retain the misses recorded at their deadlines.
+        const size_t first_period = (height - birth - 1) / scale;
+        for (size_t period = first_period; period < m_rows.size(); ++period) {
+            auto& cell = m_rows[period][bucket];
+            ++cell.outcomes.success;
+            cell.fee_sum += rate;
+            recorded = true;
+        }
+    }
+    if (height == birth || reason == MemPoolChunkEndReason::CONFIRMED) {
+        // Same-height endings had no block opportunity. Confirmed observations
+        // were recorded above and must not enter later deadlines a second time.
+        --cohort.count;
+    } else {
+        ++cohort.unknown.at(static_cast<size_t>(reason));
+    }
+    // Endings do not change earlier target results. Only still-active
+    // observations can contribute fees to future known misses.
+    cohort.fee_sum = cohort.Active() ? std::max(0.0, cohort.fee_sum - rate) : 0;
+    if (!cohort.count) {
+        start->second.erase(bucket);
+        if (start->second.empty()) m_cohorts.erase(start);
+    }
+    return recorded;
+}
+
+void ChunkConfirmStats::UpdateMovingAverages(unsigned int blocks)
+{
+    const auto factor = std::pow(decay, blocks);
+    for (auto& row : m_rows) for (auto& cell : row) {
+        cell.outcomes.success *= factor;
+        cell.outcomes.failure *= factor;
+        for (auto& count : cell.outcomes.unknown) count *= factor;
+        cell.fee_sum *= factor;
+        if (cell.outcomes.Known() == 0) cell.fee_sum = 0;
+    }
+}
+
+bool ChunkConfirmStats::Mature(unsigned int previous, unsigned int height)
+{
+    bool recorded{false};
+    if (height == previous) return false;
+    for (size_t period{0}; period < m_rows.size(); ++period) {
+        const unsigned int target = (period + 1) * scale;
+        if (height < target) continue;
+        // Also resolves deadlines passed during an observation gap. Active
+        // episodes must have been closed as unknown before advancing the clock.
+        auto it = m_cohorts.lower_bound(previous >= target ? previous - target + 1 : 0);
+        for (; it != m_cohorts.end() && it->first <= height - target; ++it) {
+            const auto weight = std::pow(decay, height - it->first - target);
+            for (const auto& [bucket, cohort] : it->second) {
+                auto& cell = m_rows[period][bucket];
+                cell.outcomes.failure += weight * cohort.Active();
+                for (size_t i{0}; i < NUM_CHUNK_END_REASONS; ++i) cell.outcomes.unknown[i] += weight * cohort.unknown[i];
+                cell.fee_sum += weight * cohort.fee_sum;
+                recorded |= cohort.Active() != 0;
+            }
+        }
+    }
+    // All targets of these birth cohorts have now been recorded.
+    if (height >= GetMaxConfirms()) m_cohorts.erase(m_cohorts.begin(), m_cohorts.upper_bound(height - GetMaxConfirms()));
+    return recorded;
+}
+
+void ChunkConfirmStats::CheckPending(const std::map<unsigned int, std::map<unsigned int, uint64_t>>& expected, unsigned int height) const
+{
+    assert(m_cohorts.size() <= GetMaxConfirms());
+    for (const auto& [birth, by_bucket] : expected) {
+        if (height - birth >= GetMaxConfirms()) continue;
+        assert(m_cohorts.contains(birth));
+        for (const auto& [bucket, count] : by_bucket) assert(m_cohorts.at(birth).at(bucket).Active() == count);
+    }
+    for (const auto& [birth, by_bucket] : m_cohorts) for (const auto& [bucket, cohort] : by_bucket) {
+        assert(birth <= height && height - birth < GetMaxConfirms());
+        uint64_t active{0};
+        if (const auto it = expected.find(birth); it != expected.end()) {
+            if (const auto b = it->second.find(bucket); b != it->second.end()) active = b->second;
+        }
+        assert(cohort.Active() == active);
+    }
+}
+
+double ChunkConfirmStats::EstimateMedianVal(int target, double sufficient, double threshold, Result* result) const
+{
+    const size_t period = (target + scale - 1) / scale - 1;
+    const auto& row = m_rows.at(period);
+    Bucket range, pass, fail, all;
+    double support{0};
+    bool passing{true}, found{false};
+    size_t best_low{0}, best_high{0}, high{row.size() - 1};
+    bool new_range{true};
+    for (size_t b = row.size(); b-- > 0;) {
+        if (result) Add(all, row[b].outcomes);
+        if (new_range) { high = b; new_range = false; }
+        range.start = b ? buckets[b - 1] : 0;
+        range.end = buckets[high];
+        Add(range, row[b].outcomes);
+        support += row[b].outcomes.Known();
+        if (support == 0 || support < sufficient / (1 - decay)) continue;
+        support = 0;
+        // Unknown outcomes remain available in diagnostics but do not affect
+        // the success ratio or satisfy the minimum sample requirement.
+        if (range.SuccessRatio() < threshold) {
+            if (passing) fail = range;
+            passing = false;
+        } else {
+            pass = range;
+            fail = Bucket{};
+            found = passing = true;
+            best_low = b;
+            best_high = high;
+            range = Bucket{};
+            new_range = true;
+        }
+    }
+    if (passing && !new_range) fail = range;
+    double median{-1};
+    if (found) {
+        double remaining = pass.Known() / 2;
+        for (size_t b = best_low; b <= best_high; ++b) {
+            const double count = row[b].outcomes.Known();
+            if (count < remaining) remaining -= count;
+            else if (count > 0) { median = row[b].fee_sum / count; break; }
+        }
+    }
+    if (result) {
+        result->pass = pass;
+        result->fail = fail;
+        all.start = 0;
+        all.end = buckets.back();
+        result->all = all;
+        result->decay = decay;
+        result->scale = scale;
+        result->target = (period + 1) * scale;
+        result->cohort_heights = m_cohorts.size();
+    }
+    return median;
+}
 
 /**
  * We will instantiate an instance of this class to track transactions that were
