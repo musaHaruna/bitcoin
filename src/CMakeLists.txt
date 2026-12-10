@@ -254,6 +254,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/warnings.cpp
   noui.cpp
   policy/ephemeral_policy.cpp
+  policy/fees/block_chunks.cpp
   policy/fees/block_policy_estimator.cpp
   policy/fees/estimator_args.cpp
   policy/fees/estimator_man.cpp

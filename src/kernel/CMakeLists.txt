@@ -35,6 +35,7 @@ add_library(bitcoinkernel
   ../node/utxo_snapshot.cpp
   ../policy/ephemeral_policy.cpp
   ../policy/feerate.cpp
+  ../policy/fees/block_chunks.cpp
   ../policy/packages.cpp
   ../policy/policy.cpp
   ../policy/rbf.cpp
