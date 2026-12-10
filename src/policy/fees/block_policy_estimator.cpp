@@ -7,9 +7,9 @@
 
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <kernel/mempool_entry.h>
 #include <policy/feerate.h>
-#include <primitives/transaction.h>
 #include <random.h>
 #include <serialize.h>
 #include <streams.h>
@@ -26,17 +26,19 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <numeric>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <map>
+#include <numeric>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 
-// The current format written, and the version required to read. Must be
-// increased to at least 309900+1 on the next breaking change.
-constexpr int CURRENT_FEES_FILE_VERSION{309900};
+// Chunk observations use a different history format from transaction estimates.
+constexpr int CURRENT_FEES_FILE_VERSION{309905};
 
 static constexpr double INF_FEERATE = 1e99;
 
@@ -357,496 +359,87 @@ void ChunkConfirmStats::Read(AutoFile& file, size_t num_buckets, unsigned int be
     }
 }
 
-/**
- * We will instantiate an instance of this class to track transactions that were
- * included in a block. We will lump transactions into a bucket according to their
- * approximate feerate and then track how long it took for those txs to be included in a block
- *
- * The tracking of unconfirmed (mempool) transactions is completely independent of the
- * historical tracking of transactions that have been confirmed in a block.
- */
-class TxConfirmStats
+std::string StringForChunkEndReason(MemPoolChunkEndReason reason)
 {
-private:
-    //Define the buckets we will group transactions into
-    const std::vector<double>& buckets;              // The upper-bound of the range for the bucket (inclusive)
-    const std::map<double, unsigned int>& bucketMap; // Map of bucket upper-bound to index into all vectors by bucket
-
-    // For each bucket X:
-    // Count the total # of txs in each bucket
-    // Track the historical moving average of this total over blocks
-    std::vector<double> txCtAvg;
-
-    // Count the total # of txs confirmed within Y blocks in each bucket
-    // Track the historical moving average of these totals over blocks
-    std::vector<std::vector<double>> confAvg; // confAvg[Y][X]
-
-    // Track moving avg of txs which have been evicted from the mempool
-    // after failing to be confirmed within Y blocks
-    std::vector<std::vector<double>> failAvg; // failAvg[Y][X]
-
-    // Sum the total feerate of all tx's in each bucket
-    // Track the historical moving average of this total over blocks
-    std::vector<double> m_feerate_avg;
-
-    // Combine the conf counts with tx counts to calculate the confirmation % for each Y,X
-    // Combine the total value with the tx counts to calculate the avg feerate per bucket
-
-    double decay;
-
-    // Resolution (# of blocks) with which confirmations are tracked
-    unsigned int scale;
-
-    // Mempool counts of outstanding transactions
-    // For each bucket X, track the number of transactions in the mempool
-    // that are unconfirmed for each possible confirmation value Y
-    std::vector<std::vector<int> > unconfTxs;  //unconfTxs[Y][X]
-    // transactions still unconfirmed after GetMaxConfirms for each bucket
-    std::vector<int> oldUnconfTxs;
-
-    void resizeInMemoryCounters(size_t newbuckets);
-
-public:
-    /**
-     * Create new TxConfirmStats. This is called by BlockPolicyEstimator's
-     * constructor with default values.
-     * @param defaultBuckets contains the upper limits for the bucket boundaries
-     * @param maxPeriods max number of periods to track
-     * @param decay how much to decay the historical moving average per block
-     */
-    TxConfirmStats(const std::vector<double>& defaultBuckets, const std::map<double, unsigned int>& defaultBucketMap,
-                   unsigned int maxPeriods, double decay, unsigned int scale);
-
-    /** Roll the circular buffer for unconfirmed txs*/
-    void ClearCurrent(unsigned int nBlockHeight);
-
-    /**
-     * Record a new transaction data point in the current block stats
-     * @param blocksToConfirm the number of blocks it took this transaction to confirm
-     * @param val the feerate of the transaction
-     * @warning blocksToConfirm is 1-based and has to be >= 1
-     */
-    void Record(int blocksToConfirm, double val);
-
-    /** Record a new transaction entering the mempool*/
-    unsigned int NewTx(unsigned int nBlockHeight, double val);
-
-    /** Remove a transaction from mempool tracking stats*/
-    void removeTx(unsigned int entryHeight, unsigned int nBestSeenHeight,
-                  unsigned int bucketIndex, bool inBlock);
-
-    /** Update our estimates by decaying our historical moving average and updating
-        with the data gathered from the current block */
-    void UpdateMovingAverages();
-
-    /**
-     * Calculate a feerate estimate.  Find the lowest value bucket (or range of buckets
-     * to make sure we have enough data points) whose transactions still have sufficient likelihood
-     * of being confirmed within the target number of confirmations
-     * @param confTarget target number of confirmations
-     * @param sufficientTxVal required average number of transactions per block in a bucket range
-     * @param minSuccess the success probability we require
-     * @param nBlockHeight the current block height
-     */
-    double EstimateMedianVal(int confTarget, double sufficientTxVal,
-                             double minSuccess, unsigned int nBlockHeight,
-                             EstimationResult *result = nullptr) const;
-
-    /** Return the max number of confirms we're tracking */
-    unsigned int GetMaxConfirms() const { return scale * confAvg.size(); }
-
-    /** Write state of estimation data to a file*/
-    void Write(AutoFile& fileout) const;
-
-    /**
-     * Read saved state of estimation data from a file and replace all internal data structures and
-     * variables with this state.
-     */
-    void Read(AutoFile& filein, size_t numBuckets);
-};
-
-
-TxConfirmStats::TxConfirmStats(const std::vector<double>& defaultBuckets,
-                                const std::map<double, unsigned int>& defaultBucketMap,
-                               unsigned int maxPeriods, double _decay, unsigned int _scale)
-    : buckets(defaultBuckets), bucketMap(defaultBucketMap), decay(_decay), scale(_scale)
-{
-    assert(_scale != 0 && "_scale must be non-zero");
-    confAvg.resize(maxPeriods);
-    failAvg.resize(maxPeriods);
-    for (unsigned int i = 0; i < maxPeriods; i++) {
-        confAvg[i].resize(buckets.size());
-        failAvg[i].resize(buckets.size());
-    }
-
-    txCtAvg.resize(buckets.size());
-    m_feerate_avg.resize(buckets.size());
-
-    resizeInMemoryCounters(buckets.size());
-}
-
-void TxConfirmStats::resizeInMemoryCounters(size_t newbuckets) {
-    // newbuckets must be passed in because the buckets referred to during Read have not been updated yet.
-    unconfTxs.resize(GetMaxConfirms());
-    for (unsigned int i = 0; i < unconfTxs.size(); i++) {
-        unconfTxs[i].resize(newbuckets);
-    }
-    oldUnconfTxs.resize(newbuckets);
-}
-
-// Roll the unconfirmed txs circular buffer
-void TxConfirmStats::ClearCurrent(unsigned int nBlockHeight)
-{
-    for (unsigned int j = 0; j < buckets.size(); j++) {
-        oldUnconfTxs[j] += unconfTxs[nBlockHeight % unconfTxs.size()][j];
-        unconfTxs[nBlockHeight%unconfTxs.size()][j] = 0;
-    }
+    static constexpr std::array<const char*, NUM_CHUNK_END_REASONS> names{
+        "confirmed", "replaced", "package_changed", "expiry", "eviction",
+        "block_changed", "local_policy",
+        "reordering", "observation_lost"};
+    return names.at(static_cast<size_t>(reason));
 }
 
 
-void TxConfirmStats::Record(int blocksToConfirm, double feerate)
-{
-    // blocksToConfirm is 1-based
-    if (blocksToConfirm < 1)
-        return;
-    int periodsToConfirm = (blocksToConfirm + scale - 1) / scale;
-    unsigned int bucketindex = bucketMap.lower_bound(feerate)->second;
-    for (size_t i = periodsToConfirm; i <= confAvg.size(); i++) {
-        confAvg[i - 1][bucketindex]++;
-    }
-    txCtAvg[bucketindex]++;
-    m_feerate_avg[bucketindex] += feerate;
-}
-
-void TxConfirmStats::UpdateMovingAverages()
-{
-    assert(confAvg.size() == failAvg.size());
-    for (unsigned int j = 0; j < buckets.size(); j++) {
-        for (unsigned int i = 0; i < confAvg.size(); i++) {
-            confAvg[i][j] *= decay;
-            failAvg[i][j] *= decay;
-        }
-        m_feerate_avg[j] *= decay;
-        txCtAvg[j] *= decay;
-    }
-}
-
-// returns -1 on error conditions
-double TxConfirmStats::EstimateMedianVal(int confTarget, double sufficientTxVal,
-                                         double successBreakPoint, unsigned int nBlockHeight,
-                                         EstimationResult *result) const
-{
-    // Counters for a bucket (or range of buckets)
-    double nConf = 0; // Number of tx's confirmed within the confTarget
-    double totalNum = 0; // Total number of tx's that were ever confirmed
-    int extraNum = 0;  // Number of tx's still in mempool for confTarget or longer
-    double failNum = 0; // Number of tx's that were never confirmed but removed from the mempool after confTarget
-    const int periodTarget = (confTarget + scale - 1) / scale;
-    const int maxbucketindex = buckets.size() - 1;
-
-    // We'll combine buckets until we have enough samples.
-    // The near and far variables will define the range we've combined
-    // The best variables are the last range we saw which still had a high
-    // enough confirmation rate to count as success.
-    // The cur variables are the current range we're counting.
-    unsigned int curNearBucket = maxbucketindex;
-    unsigned int bestNearBucket = maxbucketindex;
-    unsigned int curFarBucket = maxbucketindex;
-    unsigned int bestFarBucket = maxbucketindex;
-
-    // We'll always group buckets into sets that meet sufficientTxVal --
-    // this ensures that we're using consistent groups between different
-    // confirmation targets.
-    double partialNum = 0;
-
-    bool foundAnswer = false;
-    unsigned int bins = unconfTxs.size();
-    bool newBucketRange = true;
-    bool passing = true;
-    EstimatorBucket passBucket;
-    EstimatorBucket failBucket;
-
-    // Start counting from highest feerate transactions
-    for (int bucket = maxbucketindex; bucket >= 0; --bucket) {
-        if (newBucketRange) {
-            curNearBucket = bucket;
-            newBucketRange = false;
-        }
-        curFarBucket = bucket;
-        nConf += confAvg[periodTarget - 1][bucket];
-        partialNum += txCtAvg[bucket];
-        totalNum += txCtAvg[bucket];
-        failNum += failAvg[periodTarget - 1][bucket];
-        for (unsigned int confct = confTarget; confct < GetMaxConfirms(); confct++)
-            extraNum += unconfTxs[(nBlockHeight - confct) % bins][bucket];
-        extraNum += oldUnconfTxs[bucket];
-        // If we have enough transaction data points in this range of buckets,
-        // we can test for success
-        // (Only count the confirmed data points, so that each confirmation count
-        // will be looking at the same amount of data and same bucket breaks)
-
-        if (partialNum < sufficientTxVal / (1 - decay)) {
-            // the buckets we've added in this round aren't sufficient
-            // so keep adding
-            continue;
-        } else {
-            partialNum = 0; // reset for the next range we'll add
-
-            double curPct = nConf / (totalNum + failNum + extraNum);
-
-            // Check to see if we are no longer getting confirmed at the success rate
-            if (curPct < successBreakPoint) {
-                if (passing == true) {
-                    // First time we hit a failure record the failed bucket
-                    unsigned int failMinBucket = std::min(curNearBucket, curFarBucket);
-                    unsigned int failMaxBucket = std::max(curNearBucket, curFarBucket);
-                    failBucket.start = failMinBucket ? buckets[failMinBucket - 1] : 0;
-                    failBucket.end = buckets[failMaxBucket];
-                    failBucket.withinTarget = nConf;
-                    failBucket.totalConfirmed = totalNum;
-                    failBucket.inMempool = extraNum;
-                    failBucket.leftMempool = failNum;
-                    passing = false;
-                }
-                continue;
-            }
-            // Otherwise update the cumulative stats, and the bucket variables
-            // and reset the counters
-            else {
-                failBucket = EstimatorBucket(); // Reset any failed bucket, currently passing
-                foundAnswer = true;
-                passing = true;
-                passBucket.withinTarget = nConf;
-                nConf = 0;
-                passBucket.totalConfirmed = totalNum;
-                totalNum = 0;
-                passBucket.inMempool = extraNum;
-                passBucket.leftMempool = failNum;
-                failNum = 0;
-                extraNum = 0;
-                bestNearBucket = curNearBucket;
-                bestFarBucket = curFarBucket;
-                newBucketRange = true;
-            }
-        }
-    }
-
-    double median = -1;
-    double txSum = 0;
-
-    // Calculate the "average" feerate of the best bucket range that met success conditions
-    // Find the bucket with the median transaction and then report the average feerate from that bucket
-    // This is a compromise between finding the median which we can't since we don't save all tx's
-    // and reporting the average which is less accurate
-    unsigned int minBucket = std::min(bestNearBucket, bestFarBucket);
-    unsigned int maxBucket = std::max(bestNearBucket, bestFarBucket);
-    for (unsigned int j = minBucket; j <= maxBucket; j++) {
-        txSum += txCtAvg[j];
-    }
-    if (foundAnswer && txSum != 0) {
-        txSum = txSum / 2;
-        for (unsigned int j = minBucket; j <= maxBucket; j++) {
-            if (txCtAvg[j] < txSum)
-                txSum -= txCtAvg[j];
-            else { // we're in the right bucket
-                median = m_feerate_avg[j] / txCtAvg[j];
-                break;
-            }
-        }
-
-        passBucket.start = minBucket ? buckets[minBucket-1] : 0;
-        passBucket.end = buckets[maxBucket];
-    }
-
-    // If we were passing until we reached last few buckets with insufficient data, then report those as failed
-    if (passing && !newBucketRange) {
-        unsigned int failMinBucket = std::min(curNearBucket, curFarBucket);
-        unsigned int failMaxBucket = std::max(curNearBucket, curFarBucket);
-        failBucket.start = failMinBucket ? buckets[failMinBucket - 1] : 0;
-        failBucket.end = buckets[failMaxBucket];
-        failBucket.withinTarget = nConf;
-        failBucket.totalConfirmed = totalNum;
-        failBucket.inMempool = extraNum;
-        failBucket.leftMempool = failNum;
-    }
-
-    float passed_within_target_perc = 0.0;
-    float failed_within_target_perc = 0.0;
-    if ((passBucket.totalConfirmed + passBucket.inMempool + passBucket.leftMempool)) {
-        passed_within_target_perc = 100 * passBucket.withinTarget / (passBucket.totalConfirmed + passBucket.inMempool + passBucket.leftMempool);
-    }
-    if ((failBucket.totalConfirmed + failBucket.inMempool + failBucket.leftMempool)) {
-        failed_within_target_perc = 100 * failBucket.withinTarget / (failBucket.totalConfirmed + failBucket.inMempool + failBucket.leftMempool);
-    }
-
-    LogDebug(BCLog::ESTIMATEFEE, "FeeEst: %d > %.0f%% decay %.5f: feerate: %g from (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",
-             confTarget, 100.0 * successBreakPoint, decay,
-             median, passBucket.start, passBucket.end,
-             passed_within_target_perc,
-             passBucket.withinTarget, passBucket.totalConfirmed, passBucket.inMempool, passBucket.leftMempool,
-             failBucket.start, failBucket.end,
-             failed_within_target_perc,
-             failBucket.withinTarget, failBucket.totalConfirmed, failBucket.inMempool, failBucket.leftMempool);
-
-
-    if (result) {
-        result->pass = passBucket;
-        result->fail = failBucket;
-        result->decay = decay;
-        result->scale = scale;
-    }
-    return median;
-}
-
-void TxConfirmStats::Write(AutoFile& fileout) const
-{
-    fileout << Using<EncodedDoubleFormatter>(decay);
-    fileout << scale;
-    fileout << Using<VectorFormatter<EncodedDoubleFormatter>>(m_feerate_avg);
-    fileout << Using<VectorFormatter<EncodedDoubleFormatter>>(txCtAvg);
-    fileout << Using<VectorFormatter<VectorFormatter<EncodedDoubleFormatter>>>(confAvg);
-    fileout << Using<VectorFormatter<VectorFormatter<EncodedDoubleFormatter>>>(failAvg);
-}
-
-void TxConfirmStats::Read(AutoFile& filein, size_t numBuckets)
-{
-    // Read data file and do some very basic sanity checking
-    // buckets and bucketMap are not updated yet, so don't access them
-    // If there is a read failure, we'll just discard this entire object anyway
-    uint64_t maxConfirms, maxPeriods;
-
-    // The current version will store the decay with each individual TxConfirmStats and also keep a scale factor
-    filein >> Using<EncodedDoubleFormatter>(decay);
-    if (decay <= 0 || decay >= 1) {
-        throw std::runtime_error("Corrupt estimates file. Decay must be between 0 and 1 (non-inclusive)");
-    }
-    filein >> scale;
-    if (scale == 0) {
-        throw std::runtime_error("Corrupt estimates file. Scale must be non-zero");
-    }
-
-    filein >> Using<VectorFormatter<EncodedDoubleFormatter>>(m_feerate_avg);
-    if (m_feerate_avg.size() != numBuckets) {
-        throw std::runtime_error("Corrupt estimates file. Mismatch in feerate average bucket count");
-    }
-    filein >> Using<VectorFormatter<EncodedDoubleFormatter>>(txCtAvg);
-    if (txCtAvg.size() != numBuckets) {
-        throw std::runtime_error("Corrupt estimates file. Mismatch in tx count bucket count");
-    }
-    filein >> Using<VectorFormatter<VectorFormatter<EncodedDoubleFormatter>>>(confAvg);
-    maxPeriods = confAvg.size();
-    maxConfirms = scale * maxPeriods;
-
-    if (maxConfirms <= 0 || maxConfirms > 6 * 24 * 7) { // one week
-        throw std::runtime_error("Corrupt estimates file.  Must maintain estimates for between 1 and 1008 (one week) confirms");
-    }
-    for (unsigned int i = 0; i < maxPeriods; i++) {
-        if (confAvg[i].size() != numBuckets) {
-            throw std::runtime_error("Corrupt estimates file. Mismatch in feerate conf average bucket count");
-        }
-    }
-
-    filein >> Using<VectorFormatter<VectorFormatter<EncodedDoubleFormatter>>>(failAvg);
-    if (maxPeriods != failAvg.size()) {
-        throw std::runtime_error("Corrupt estimates file. Mismatch in confirms tracked for failures");
-    }
-    for (unsigned int i = 0; i < maxPeriods; i++) {
-        if (failAvg[i].size() != numBuckets) {
-            throw std::runtime_error("Corrupt estimates file. Mismatch in one of failure average bucket counts");
-        }
-    }
-
-    // Resize the current block variables which aren't stored in the data file
-    // to match the number of confirms and buckets
-    resizeInMemoryCounters(numBuckets);
-
-    LogDebug(BCLog::ESTIMATEFEE, "Reading estimates: %u buckets counting confirms up to %u blocks\n",
-             numBuckets, maxConfirms);
-}
-
-unsigned int TxConfirmStats::NewTx(unsigned int nBlockHeight, double val)
-{
-    unsigned int bucketindex = bucketMap.lower_bound(val)->second;
-    unsigned int blockIndex = nBlockHeight % unconfTxs.size();
-    unconfTxs[blockIndex][bucketindex]++;
-    return bucketindex;
-}
-
-void TxConfirmStats::removeTx(unsigned int entryHeight, unsigned int nBestSeenHeight, unsigned int bucketindex, bool inBlock)
-{
-    //nBestSeenHeight is not updated yet for the new block
-    int blocksAgo = nBestSeenHeight - entryHeight;
-    if (nBestSeenHeight == 0)  // the BlockPolicyEstimator hasn't seen any blocks yet
-        blocksAgo = 0;
-    if (blocksAgo < 0) {
-        LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy error, blocks ago is negative for mempool tx\n");
-        return;  //This can't happen because we call this with our best seen height, no entries can have higher
-    }
-
-    if (blocksAgo >= (int)unconfTxs.size()) {
-        if (oldUnconfTxs[bucketindex] > 0) {
-            oldUnconfTxs[bucketindex]--;
-        } else {
-            LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy error, mempool tx removed from >25 blocks,bucketIndex=%u already\n",
-                     bucketindex);
-        }
-    }
-    else {
-        unsigned int blockIndex = entryHeight % unconfTxs.size();
-        if (unconfTxs[blockIndex][bucketindex] > 0) {
-            unconfTxs[blockIndex][bucketindex]--;
-        } else {
-            LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy error, mempool tx removed from blockIndex=%u,bucketIndex=%u already\n",
-                     blockIndex, bucketindex);
-        }
-    }
-    if (!inBlock && (unsigned int)blocksAgo >= scale) { // Only counts as a failure if not confirmed for entire period
-        assert(scale != 0);
-        unsigned int periodsAgo = blocksAgo / scale;
-        for (size_t i = 0; i < periodsAgo && i < failAvg.size(); i++) {
-            failAvg[i][bucketindex]++;
-        }
-    }
-}
-
-bool CBlockPolicyEstimator::removeTx(Txid hash)
-{
-    LOCK(m_cs_fee_estimator);
-    return _removeTx(hash, /*inBlock=*/false);
-}
-
-bool CBlockPolicyEstimator::_removeTx(const Txid& hash, bool inBlock)
+void CBlockPolicyEstimator::ClearUnconfirmed()
 {
     AssertLockHeld(m_cs_fee_estimator);
-    std::map<Txid, TxStatsInfo>::iterator pos = mapMemPoolTxs.find(hash);
-    if (pos != mapMemPoolTxs.end()) {
-        feeStats->removeTx(pos->second.blockHeight, nBestSeenHeight, pos->second.bucketIndex, inBlock);
-        shortStats->removeTx(pos->second.blockHeight, nBestSeenHeight, pos->second.bucketIndex, inBlock);
-        longStats->removeTx(pos->second.blockHeight, nBestSeenHeight, pos->second.bucketIndex, inBlock);
-        mapMemPoolTxs.erase(hash);
-        return true;
-    } else {
-        return false;
+    while (!mapMemPoolChunks.empty()) EndChunk(mapMemPoolChunks.begin()->first, MemPoolChunkEndReason::OBSERVATION_LOST);
+}
+
+void CBlockPolicyEstimator::ResetHistory(unsigned int height)
+{
+    AssertLockHeld(m_cs_fee_estimator);
+    mapMemPoolChunks.clear();
+    for (auto* stats : {feeStats.get(), shortStats.get(), longStats.get()}) stats->Reset();
+    nBestSeenHeight = m_resolved_height = height;
+    LogDebug(BCLog::ESTIMATEFEE, "PKGFEE reset height=%u\n", height);
+    firstRecordedHeight = historicalFirst = historicalBest = 0;
+    m_have_observation = true;
+}
+
+void CBlockPolicyEstimator::StartChunk(const MemPoolChunk& chunk, unsigned int height)
+{
+    AssertLockHeld(m_cs_fee_estimator);
+    assert(height == nBestSeenHeight);
+    if (!chunk.m_fee_estimation_eligible || chunk.m_fee_rate.size <= 0 || !MoneyRange(chunk.m_fee_rate.fee)) return;
+    const int64_t vsize = (int64_t{chunk.m_fee_rate.size} + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+    const double rate = CFeeRate(chunk.m_fee_rate.fee, vsize).GetFeePerK();
+    const auto bucket = feeStats->NewChunk(height, rate);
+    const auto short_bucket = shortStats->NewChunk(height, rate);
+    const auto long_bucket = longStats->NewChunk(height, rate);
+    assert(bucket == short_bucket && bucket == long_bucket);
+    const auto [it, inserted] = mapMemPoolChunks.emplace(chunk.m_chunk_hash,
+        ChunkStatsInfo{height, bucket, chunk.m_fee_rate, ++m_next_observation_id});
+    assert(inserted);
+    LogDebug(BCLog::ESTIMATEFEE, "PKGFEE start id=%u height=%u fee=%d weight=%d vsize=%d members=%u hash=%s\n",
+             it->second.observation_id, height, chunk.m_fee_rate.fee, chunk.m_fee_rate.size, vsize,
+             chunk.m_member_count, chunk.m_chunk_hash.ToString());
+}
+
+bool CBlockPolicyEstimator::EndChunk(const uint256& hash, MemPoolChunkEndReason outcome)
+{
+    AssertLockHeld(m_cs_fee_estimator);
+    const auto it = mapMemPoolChunks.find(hash);
+    if (it == mapMemPoolChunks.end()) return false;
+    const auto& observation = it->second;
+    assert(observation.blockHeight <= nBestSeenHeight);
+    const auto& observed = observation.observed_fee_weight;
+    const int64_t vsize = (int64_t{observed.size} + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+    const double rate = CFeeRate(observed.fee, vsize).GetFeePerK();
+    bool recorded{false};
+    for (auto* stats : {feeStats.get(), shortStats.get(), longStats.get()}) {
+        recorded |= stats->EndChunk(observation.blockHeight, nBestSeenHeight, observation.bucketIndex, rate, outcome);
     }
+    if (recorded && firstRecordedHeight == 0) firstRecordedHeight = nBestSeenHeight;
+    LogDebug(BCLog::ESTIMATEFEE, "PKGFEE end id=%u height=%u known_through=%u reason=%s\n",
+             observation.observation_id, nBestSeenHeight, m_resolved_height, StringForChunkEndReason(outcome));
+    ++m_endings.at(static_cast<size_t>(outcome));
+    mapMemPoolChunks.erase(it);
+    return outcome == MemPoolChunkEndReason::CONFIRMED;
 }
 
 CBlockPolicyEstimator::CBlockPolicyEstimator(const fs::path& estimation_filepath, const bool read_stale_estimates)
     : m_estimation_filepath{estimation_filepath}
 {
+    LogDebug(BCLog::ESTIMATEFEE, "PKGFEE session format=1\n");
     static_assert(MIN_BUCKET_FEERATE > 0, "Min feerate must be nonzero");
-    size_t bucketIndex = 0;
-
-    for (double bucketBoundary = MIN_BUCKET_FEERATE; bucketBoundary <= MAX_BUCKET_FEERATE; bucketBoundary *= FEE_SPACING, bucketIndex++) {
+    for (double bucketBoundary = MIN_BUCKET_FEERATE; bucketBoundary <= MAX_BUCKET_FEERATE; bucketBoundary *= FEE_SPACING) {
         buckets.push_back(bucketBoundary);
-        bucketMap[bucketBoundary] = bucketIndex;
     }
     buckets.push_back(INF_FEERATE);
-    bucketMap[INF_FEERATE] = bucketIndex;
-    assert(bucketMap.size() == buckets.size());
 
-    feeStats = std::unique_ptr<TxConfirmStats>(new TxConfirmStats(buckets, bucketMap, MED_BLOCK_PERIODS, MED_DECAY, MED_SCALE));
-    shortStats = std::unique_ptr<TxConfirmStats>(new TxConfirmStats(buckets, bucketMap, SHORT_BLOCK_PERIODS, SHORT_DECAY, SHORT_SCALE));
-    longStats = std::unique_ptr<TxConfirmStats>(new TxConfirmStats(buckets, bucketMap, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE));
+    feeStats = std::unique_ptr<ChunkConfirmStats>(new ChunkConfirmStats(buckets, MED_BLOCK_PERIODS, MED_DECAY, MED_SCALE));
+    shortStats = std::unique_ptr<ChunkConfirmStats>(new ChunkConfirmStats(buckets, SHORT_BLOCK_PERIODS, SHORT_DECAY, SHORT_SCALE));
+    longStats = std::unique_ptr<ChunkConfirmStats>(new ChunkConfirmStats(buckets, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE));
 
     AutoFile est_file{fsbridge::fopen(m_estimation_filepath, "rb")};
 
@@ -868,126 +461,104 @@ CBlockPolicyEstimator::CBlockPolicyEstimator(const fs::path& estimation_filepath
 
 CBlockPolicyEstimator::~CBlockPolicyEstimator() = default;
 
-void CBlockPolicyEstimator::processTransaction(const NewMempoolTransactionInfo& tx)
+void CBlockPolicyEstimator::processMempoolUpdate(const MemPoolChunksUpdate& update)
 {
     LOCK(m_cs_fee_estimator);
-    const unsigned int txHeight = tx.info.txHeight;
-    const auto& hash = tx.info.m_tx->GetHash();
-    if (mapMemPoolTxs.contains(hash)) {
-        LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy error mempool tx %s already being tracked\n",
-                 hash.ToString());
+    // A listener can attach after publication began. Once attached, reject
+    // replay and cancel pending samples if an event was lost.
+    if (update.sequence == 0 || (m_last_sequence && update.sequence <= *m_last_sequence)) return;
+    const bool sequence_gap = m_last_sequence && update.sequence - *m_last_sequence != 1;
+    m_last_sequence = update.sequence;
+    if (update.reset_observations) ResetHistory(update.observation_height.value_or(nBestSeenHeight));
+    else if (sequence_gap) ClearUnconfirmed();
+
+    const bool block = update.cause == MemPoolUpdateCause::BLOCK;
+    if (!update.observation_height) {
+        ClearUnconfirmed();
+        m_have_observation = false;
         return;
     }
-
-    if (txHeight != nBestSeenHeight) {
-        // Ignore side chains and re-orgs; assuming they are random they don't
-        // affect the estimate.  We'll potentially double count transactions in 1-block reorgs.
-        // Ignore txs if BlockPolicyEstimator is not in sync with ActiveChain().Tip().
-        // It will be synced next time a block is processed.
-        return;
+    const unsigned int height = *update.observation_height;
+    if (height < nBestSeenHeight) ResetHistory(height);
+    const bool new_block = block && height > nBestSeenHeight;
+    const bool continuous = m_have_observation;
+    if (!continuous || (height > nBestSeenHeight && (!block || height - nBestSeenHeight != 1))) {
+        ClearUnconfirmed();
     }
-    // This transaction should only count for fee estimation if:
-    // - it's not being re-added during a reorg which bypasses typical mempool fee limits
-    // - the node is not behind
-    // - the transaction is not dependent on any other transactions in the mempool
-    // - it's not part of a package.
-    const bool validForFeeEstimation = !tx.m_mempool_limit_bypassed && !tx.m_submitted_in_package && tx.m_chainstate_is_current && tx.m_has_no_mempool_parents;
-
-    // Only want to be updating estimates when our blockchain is synced,
-    // otherwise we'll miscalculate how many blocks its taking to get included.
-    if (!validForFeeEstimation) {
-        untrackedTxs++;
-        return;
+    // Decay existing rows first; resolve new deadlines after block evidence.
+    const unsigned int previous_height = nBestSeenHeight;
+    assert(height >= previous_height);
+    if (height > previous_height) {
+        for (auto* stats : {feeStats.get(), shortStats.get(), longStats.get()}) stats->UpdateMovingAverages(height - previous_height);
     }
-    trackedTxs++;
+    nBestSeenHeight = height;
+    const auto mature = [&]() EXCLUSIVE_LOCKS_REQUIRED(m_cs_fee_estimator) {
+        bool recorded{false};
+        for (auto* stats : {feeStats.get(), shortStats.get(), longStats.get()}) recorded |= stats->Mature(previous_height, height);
+        if (recorded && firstRecordedHeight == 0) firstRecordedHeight = height;
+        m_resolved_height = height;
+    };
+    m_have_observation = true;
+    if (block && !update.chainstate_is_current) ClearUnconfirmed();
 
-    // Feerates are stored and reported as BTC-per-kb:
-    const CFeeRate feeRate(tx.info.m_fee, tx.info.m_virtual_transaction_size);
-
-    mapMemPoolTxs[hash].blockHeight = txHeight;
-    unsigned int bucketIndex = feeStats->NewTx(txHeight, static_cast<double>(feeRate.GetFeePerK()));
-    mapMemPoolTxs[hash].bucketIndex = bucketIndex;
-    unsigned int bucketIndex2 = shortStats->NewTx(txHeight, static_cast<double>(feeRate.GetFeePerK()));
-    assert(bucketIndex == bucketIndex2);
-    unsigned int bucketIndex3 = longStats->NewTx(txHeight, static_cast<double>(feeRate.GetFeePerK()));
-    assert(bucketIndex == bucketIndex3);
+    std::map<uint256, const MemPoolChunk*> next;
+    for (const auto& chunk : update.new_chunks) {
+        if (!next.emplace(chunk.m_chunk_hash, &chunk).second) {
+            ClearUnconfirmed();
+            mature();
+            return;
+        }
+    }
+    const bool learn_block = new_block && continuous && !sequence_gap &&
+        !update.reset_observations && update.chainstate_is_current;
+    unsigned int counted{0};
+    for (const auto& [hash, ending] : update.old_chunks) {
+        const auto tracked = mapMemPoolChunks.find(hash);
+        if (tracked == mapMemPoolChunks.end()) continue;
+        const auto replacement = next.find(hash);
+        if (replacement != next.end() && replacement->second->m_fee_estimation_eligible &&
+            replacement->second->m_fee_rate == tracked->second.observed_fee_weight) {
+            continue; // Preserve the original age and pending bucket.
+        }
+        const auto outcome = (!block || learn_block) && (block || ending != MemPoolChunkEndReason::CONFIRMED)
+            ? ending : MemPoolChunkEndReason::OBSERVATION_LOST;
+        counted += EndChunk(hash, outcome);
+    }
+    for (const auto& chunk : update.new_chunks) {
+        if (const auto tracked = mapMemPoolChunks.find(chunk.m_chunk_hash); tracked != mapMemPoolChunks.end()) {
+            if (chunk.m_fee_estimation_eligible && tracked->second.observed_fee_weight == chunk.m_fee_rate) continue;
+            // An inconsistent producer snapshot must not change an observation
+            // in place or pair a new rate with its previous age.
+            EndChunk(chunk.m_chunk_hash, MemPoolChunkEndReason::OBSERVATION_LOST);
+        }
+        if (update.chainstate_is_current) StartChunk(chunk, height);
+    }
+    // Confirmation/ambiguity at the deadline takes precedence over a miss.
+    mature();
+    if (block) {
+        LogDebug(BCLog::ESTIMATEFEE, "PKGFEE block height=%u continuous=%d\n", height, learn_block);
+        LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy estimates updated by %u chunks at height %u, pending %u\n",
+                 counted, height, mapMemPoolChunks.size());
+    }
 }
 
-bool CBlockPolicyEstimator::processBlockTx(unsigned int nBlockHeight, const RemovedMempoolTransactionInfo& tx)
-{
-    AssertLockHeld(m_cs_fee_estimator);
-    if (!_removeTx(tx.info.m_tx->GetHash(), true)) {
-        // This transaction wasn't being tracked for fee estimation
-        return false;
-    }
-
-    // How many blocks did it take for miners to include this transaction?
-    // blocksToConfirm is 1-based, so a transaction included in the earliest
-    // possible block has confirmation count of 1
-    int blocksToConfirm = nBlockHeight - tx.info.txHeight;
-    if (blocksToConfirm <= 0) {
-        // This can't happen because we don't process transactions from a block with a height
-        // lower than our greatest seen height
-        LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy error Transaction had negative blocksToConfirm\n");
-        return false;
-    }
-
-    // Feerates are stored and reported as BTC-per-kb:
-    CFeeRate feeRate(tx.info.m_fee, tx.info.m_virtual_transaction_size);
-
-    feeStats->Record(blocksToConfirm, static_cast<double>(feeRate.GetFeePerK()));
-    shortStats->Record(blocksToConfirm, static_cast<double>(feeRate.GetFeePerK()));
-    longStats->Record(blocksToConfirm, static_cast<double>(feeRate.GetFeePerK()));
-    return true;
-}
-
-void CBlockPolicyEstimator::processBlock(const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block,
-                                         unsigned int nBlockHeight)
+void CBlockPolicyEstimator::SanityCheck() const
 {
     LOCK(m_cs_fee_estimator);
-    if (nBlockHeight <= nBestSeenHeight) {
-        // Ignore side chains and re-orgs; assuming they are random
-        // they don't affect the estimate.
-        // And if an attacker can re-org the chain at will, then
-        // you've got much bigger problems than "attacker can influence
-        // transaction fees."
-        return;
+    std::map<unsigned int, std::map<unsigned int, uint64_t>> expected;
+    for (const auto& [hash, observation] : mapMemPoolChunks) {
+        assert(observation.blockHeight <= nBestSeenHeight);
+        assert(observation.bucketIndex < buckets.size());
+        const auto& observed = observation.observed_fee_weight;
+        assert(observed.size > 0 && MoneyRange(observed.fee));
+        const int64_t vsize = (int64_t{observed.size} + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+        const double rate = CFeeRate(observed.fee, vsize).GetFeePerK();
+        assert(std::ranges::lower_bound(buckets, rate) - buckets.begin() == observation.bucketIndex);
+        ++expected[observation.blockHeight][observation.bucketIndex];
     }
-
-    // Must update nBestSeenHeight in sync with ClearCurrent so that
-    // calls to removeTx (via processBlockTx) correctly calculate age
-    // of unconfirmed txs to remove from tracking.
-    nBestSeenHeight = nBlockHeight;
-
-    // Update unconfirmed circular buffer
-    feeStats->ClearCurrent(nBlockHeight);
-    shortStats->ClearCurrent(nBlockHeight);
-    longStats->ClearCurrent(nBlockHeight);
-
-    // Decay all exponential averages
-    feeStats->UpdateMovingAverages();
-    shortStats->UpdateMovingAverages();
-    longStats->UpdateMovingAverages();
-
-    unsigned int countedTxs = 0;
-    // Update averages with data points from current block
-    for (const auto& tx : txs_removed_for_block) {
-        if (processBlockTx(nBlockHeight, tx))
-            countedTxs++;
-    }
-
-    if (firstRecordedHeight == 0 && countedTxs > 0) {
-        firstRecordedHeight = nBestSeenHeight;
-        LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy first recorded height %u\n", firstRecordedHeight);
-    }
-
-
-    LogDebug(BCLog::ESTIMATEFEE, "Blockpolicy estimates updated by %u of %u block txs, since last block %u of %u tracked, mempool map size %u, max target %u from %s\n",
-             countedTxs, txs_removed_for_block.size(), trackedTxs, trackedTxs + untrackedTxs, mapMemPoolTxs.size(),
-             MaxUsableEstimate(), HistoricalBlockSpan() > BlockSpan() ? "historical" : "current");
-
-    trackedTxs = 0;
-    untrackedTxs = 0;
+    feeStats->CheckPending(expected, nBestSeenHeight);
+    shortStats->CheckPending(expected, nBestSeenHeight);
+    longStats->CheckPending(expected, nBestSeenHeight);
 }
 
 CFeeRate CBlockPolicyEstimator::estimateFee(int confTarget) const
@@ -1001,38 +572,36 @@ CFeeRate CBlockPolicyEstimator::estimateFee(int confTarget) const
 
 CFeeRate CBlockPolicyEstimator::estimateRawFee(int confTarget, double successThreshold, FeeEstimateHorizon horizon, EstimationResult* result) const
 {
-    TxConfirmStats* stats = nullptr;
-    double sufficientTxs = SUFFICIENT_FEETXS;
-    switch (horizon) {
-    case FeeEstimateHorizon::SHORT_HALFLIFE: {
-        stats = shortStats.get();
-        sufficientTxs = SUFFICIENT_TXS_SHORT;
-        break;
-    }
-    case FeeEstimateHorizon::MED_HALFLIFE: {
-        stats = feeStats.get();
-        break;
-    }
-    case FeeEstimateHorizon::LONG_HALFLIFE: {
-        stats = longStats.get();
-        break;
-    }
-    } // no default case, so the compiler can warn about missing cases
-    assert(stats);
-
     LOCK(m_cs_fee_estimator);
+    const auto& stats = Stats(horizon);
+    const double sufficient = horizon == FeeEstimateHorizon::SHORT_HALFLIFE ? SUFFICIENT_CHUNKS_SHORT : SUFFICIENT_FEE_CHUNKS;
+
     // Return failure if trying to analyze a target we're not tracking
-    if (confTarget <= 0 || (unsigned int)confTarget > stats->GetMaxConfirms())
+    if (confTarget <= 0 || (unsigned int)confTarget > stats.GetMaxConfirms())
         return CFeeRate(0);
-    if (successThreshold > 1)
+    if (!std::isfinite(successThreshold) || successThreshold < 0 || successThreshold > 1)
         return CFeeRate(0);
 
-    double median = stats->EstimateMedianVal(confTarget, sufficientTxs, successThreshold, nBestSeenHeight, result);
+    double median = stats.EstimateMedianVal(confTarget, sufficient, successThreshold, result);
+    if (result) {
+        result->active_observations = mapMemPoolChunks.size();
+        result->endings = m_endings;
+    }
 
     if (median < 0)
         return CFeeRate(0);
 
     return CFeeRate(llround(median));
+}
+
+ChunkConfirmStats& CBlockPolicyEstimator::Stats(FeeEstimateHorizon horizon) const
+{
+    switch (horizon) {
+    case FeeEstimateHorizon::SHORT_HALFLIFE: return *shortStats;
+    case FeeEstimateHorizon::MED_HALFLIFE: return *feeStats;
+    case FeeEstimateHorizon::LONG_HALFLIFE: return *longStats;
+    }
+    assert(false);
 }
 
 unsigned int CBlockPolicyEstimator::HighestTargetTracked(FeeEstimateHorizon horizon) const
@@ -1076,10 +645,14 @@ unsigned int CBlockPolicyEstimator::MaxUsableEstimate() const
     return std::min(longStats->GetMaxConfirms(), std::max(BlockSpan(), HistoricalBlockSpan()) / 2);
 }
 
-/** Return a fee estimate at the required successThreshold from the shortest
- * time horizon which tracks confirmations up to the desired target.  If
- * checkShorterHorizon is requested, also allow short time horizon estimates
- * for a lower target to reduce the given answer */
+/** A candidate smart estimate takes the maximum of the feerates calculated with
+ * a 60% threshold at target / 2, an 85% threshold at target and a 95% threshold
+ * at 2 * target. Conservative candidates retain that estimate as a floor and
+ * also check the 95% threshold at 2 * target over longer time horizons.
+ * Return the lowest valid candidate at
+ * the requested target or a tighter target, so allowing more time cannot
+ * increase the estimate.
+ */
 CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation *feeCalc, bool conservative) const
 {
     LOCK(m_cs_fee_estimator);
@@ -1106,17 +679,15 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
 
     if (confTarget <= 1) return CFeeRate(0); // error condition
 
-    const auto best_seen_height = nBestSeenHeight;
-
     struct Horizon {
-        const TxConfirmStats& stats;
+        const ChunkConfirmStats& stats;
         unsigned int scale;
         double sufficient;
         std::map<std::pair<unsigned int, double>, double> cache;
     };
-    Horizon short_horizon{*shortStats, SHORT_SCALE, SUFFICIENT_TXS_SHORT, {}};
-    Horizon medium_horizon{*feeStats, MED_SCALE, SUFFICIENT_FEETXS, {}};
-    Horizon long_horizon{*longStats, LONG_SCALE, SUFFICIENT_FEETXS, {}};
+    Horizon short_horizon{*shortStats, SHORT_SCALE, SUFFICIENT_CHUNKS_SHORT, {}};
+    Horizon medium_horizon{*feeStats, MED_SCALE, SUFFICIENT_FEE_CHUNKS, {}};
+    Horizon long_horizon{*longStats, LONG_SCALE, SUFFICIENT_FEE_CHUNKS, {}};
 
     struct Estimate {
         double median{-1};
@@ -1126,11 +697,11 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
     };
     // Different targets can use the same row. Cache its scalar estimate for
     // each threshold, limiting candidate bucket scans to (12 + 24 + 42) * 3.
-    const auto estimate = [&](Horizon& horizon, unsigned int target, double threshold) {
+    const auto estimate = [](Horizon& horizon, unsigned int target, double threshold) {
         const unsigned int effective_target = ((target + horizon.scale - 1) / horizon.scale) * horizon.scale;
         auto [it, inserted] = horizon.cache.try_emplace({effective_target, threshold});
         if (inserted) {
-            it->second = horizon.stats.EstimateMedianVal(effective_target, horizon.sufficient, threshold, best_seen_height, nullptr);
+            it->second = horizon.stats.EstimateMedianVal(effective_target, horizon.sufficient, threshold, nullptr);
         }
         return Estimate{it->second, &horizon, effective_target, threshold};
     };
@@ -1205,11 +776,13 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
     // Recompute only the winner's diagnostics instead of caching a full
     // EstimationResult for every row. Keep requested-target diagnostics on failure.
     assert(best.horizon);
-    best.horizon->stats.EstimateMedianVal(best.target, best.horizon->sufficient, best.threshold, best_seen_height, &feeCalc->est);
+    best.horizon->stats.EstimateMedianVal(best.target, best.horizon->sufficient, best.threshold, &feeCalc->est);
     if (best.median <= 0) return CFeeRate(0); // error condition
 
-    LogDebug(BCLog::ESTIMATEFEE, "estimateSmartFee feerate=%g requested=%d returned=%d reason=%s\n",
-             best.median, feeCalc->desiredTarget, feeCalc->returnedTarget, StringForBlockPolicyEstimateReason(feeCalc->reason));
+    LogDebug(BCLog::ESTIMATEFEE, "estimateSmartFee feerate=%g requested=%d returned=%d reason=%s known_ratio=%g known=%g lower=%g upper=%g total=%g unknown=%g\n",
+             best.median, feeCalc->desiredTarget, feeCalc->returnedTarget, StringForBlockPolicyEstimateReason(feeCalc->reason),
+             feeCalc->est.pass.SuccessRatio(), feeCalc->est.pass.Known(),
+             feeCalc->est.pass.Lower(), feeCalc->est.pass.Upper(), feeCalc->est.pass.Total(), feeCalc->est.pass.Unknown());
 
     return CFeeRate(llround(best.median));
 }
@@ -1271,9 +844,9 @@ bool CBlockPolicyEstimator::Write(AutoFile& fileout) const
             fileout << historicalFirst << historicalBest;
         }
         fileout << Using<VectorFormatter<EncodedDoubleFormatter>>(buckets);
-        feeStats->Write(fileout);
-        shortStats->Write(fileout);
-        longStats->Write(fileout);
+        feeStats->Write(fileout, nBestSeenHeight);
+        shortStats->Write(fileout, nBestSeenHeight);
+        longStats->Write(fileout, nBestSeenHeight);
     }
     catch (const std::exception&) {
         LogWarning("Unable to write policy estimator data (non-fatal)");
@@ -1312,28 +885,32 @@ bool CBlockPolicyEstimator::Read(AutoFile& filein)
         if (numBuckets <= 1 || numBuckets > 1000) {
             throw std::runtime_error("Corrupt estimates file. Must have between 2 and 1000 feerate buckets");
         }
-
-        std::unique_ptr<TxConfirmStats> fileFeeStats(new TxConfirmStats(buckets, bucketMap, MED_BLOCK_PERIODS, MED_DECAY, MED_SCALE));
-        std::unique_ptr<TxConfirmStats> fileShortStats(new TxConfirmStats(buckets, bucketMap, SHORT_BLOCK_PERIODS, SHORT_DECAY, SHORT_SCALE));
-        std::unique_ptr<TxConfirmStats> fileLongStats(new TxConfirmStats(buckets, bucketMap, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE));
-        fileFeeStats->Read(filein, numBuckets);
-        fileShortStats->Read(filein, numBuckets);
-        fileLongStats->Read(filein, numBuckets);
-
-        // Fee estimates file parsed correctly
-        // Copy buckets from file and refresh our bucketmap
-        buckets = fileBuckets;
-        bucketMap.clear();
-        for (unsigned int i = 0; i < buckets.size(); i++) {
-            bucketMap[buckets[i]] = i;
+        if (fileBuckets.back() != INF_FEERATE ||
+            std::ranges::any_of(fileBuckets, [](double value) { return !std::isfinite(value) || value <= 0; }) ||
+            std::adjacent_find(fileBuckets.begin(), fileBuckets.end(), std::greater_equal<double>{}) != fileBuckets.end()) {
+            throw std::runtime_error("Corrupt estimates file. Invalid fee bucket boundaries");
         }
 
-        // Destroy old TxConfirmStats and point to new ones that already reference buckets and bucketMap
+        std::unique_ptr<ChunkConfirmStats> fileFeeStats(new ChunkConfirmStats(buckets, MED_BLOCK_PERIODS, MED_DECAY, MED_SCALE));
+        std::unique_ptr<ChunkConfirmStats> fileShortStats(new ChunkConfirmStats(buckets, SHORT_BLOCK_PERIODS, SHORT_DECAY, SHORT_SCALE));
+        std::unique_ptr<ChunkConfirmStats> fileLongStats(new ChunkConfirmStats(buckets, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE));
+        fileFeeStats->Read(filein, numBuckets, nFileBestSeenHeight);
+        fileShortStats->Read(filein, numBuckets, nFileBestSeenHeight);
+        fileLongStats->Read(filein, numBuckets, nFileBestSeenHeight);
+
+        // Fee estimates file parsed correctly
+        buckets = std::move(fileBuckets);
+
+        // New statistics already reference the updated bucket vector.
         feeStats = std::move(fileFeeStats);
         shortStats = std::move(fileShortStats);
         longStats = std::move(fileLongStats);
 
-        nBestSeenHeight = nFileBestSeenHeight;
+        mapMemPoolChunks.clear();
+        m_have_observation = false;
+        m_last_sequence.reset();
+        firstRecordedHeight = 0;
+        nBestSeenHeight = m_resolved_height = nFileBestSeenHeight;
         historicalFirst = nFileHistoricalFirst;
         historicalBest = nFileHistoricalBest;
     }
@@ -1348,14 +925,10 @@ void CBlockPolicyEstimator::FlushUnconfirmed()
 {
     const auto startclear{SteadyClock::now()};
     LOCK(m_cs_fee_estimator);
-    size_t num_entries = mapMemPoolTxs.size();
-    // Remove every entry in mapMemPoolTxs
-    while (!mapMemPoolTxs.empty()) {
-        auto mi = mapMemPoolTxs.begin();
-        _removeTx(mi->first, false); // this calls erase() on mapMemPoolTxs
-    }
+    size_t num_entries = mapMemPoolChunks.size();
+    ClearUnconfirmed();
     const auto endclear{SteadyClock::now()};
-    LogDebug(BCLog::ESTIMATEFEE, "Recorded %u unconfirmed txs from mempool in %.3fs\n", num_entries, Ticks<SecondsDouble>(endclear - startclear));
+    LogDebug(BCLog::ESTIMATEFEE, "Recorded %u unconfirmed chunks from mempool in %.3fs\n", num_entries, Ticks<SecondsDouble>(endclear - startclear));
 }
 
 std::chrono::hours CBlockPolicyEstimator::GetFeeEstimatorFileAge()

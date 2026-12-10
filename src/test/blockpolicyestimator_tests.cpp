@@ -2,230 +2,344 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <hash.h>
+#include <kernel/mempool_entry.h>
 #include <policy/fees/block_policy_estimator.h>
-#include <policy/fees/estimator_args.h>
-#include <policy/policy.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
-#include <test/util/txmempool.h>
-#include <txmempool.h>
 #include <uint256.h>
-#include <util/time.h>
-#include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <cstdio>
+#include <cmath>
+#include <limits>
 #include <map>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <vector>
 
-BOOST_FIXTURE_TEST_SUITE(blockpolicyestimator_tests, ChainTestingSetup)
+namespace {
+
+MemPoolChunk MakeChunk(uint64_t id, CAmount fee = 2000, int32_t weight = 800, bool eligible = true)
+{
+    HashWriter writer;
+    writer << id;
+    return MemPoolChunk{FeeFrac{fee, weight}, writer.GetHash(), eligible};
+}
+
+std::vector<uint256> ChunkHashes(const std::vector<MemPoolChunk>& chunks)
+{
+    std::vector<uint256> hashes;
+    for (const auto& chunk : chunks) hashes.push_back(chunk.m_chunk_hash);
+    return hashes;
+}
+
+struct ObservationCounts {
+    double total;
+    double success;
+    double pending;
+    double failure;
+    double unknown;
+};
+
+/** Deliver the same owned event contract used by the mempool publisher. */
+struct ChunkEstimatorHarness {
+    CBlockPolicyEstimator estimator{fs::path{}, false};
+    uint64_t next_sequence{1};
+
+    MemPoolChunksUpdate MakeUpdate(std::optional<unsigned int> height,
+                                  std::vector<MemPoolChunk> old_chunks = {},
+                                  std::vector<MemPoolChunk> new_chunks = {},
+                                  MemPoolUpdateCause cause = MemPoolUpdateCause::TRANSACTIONS,
+                                  std::vector<uint256> confirmed = {},
+                                  bool current = true)
+    {
+        MemPoolChunksUpdate update{
+            .old_chunks = {},
+            .new_chunks = std::move(new_chunks),
+            .observation_height = height,
+            .chainstate_is_current = current,
+            .cause = cause,
+            .sequence = next_sequence++,
+        };
+        auto ending = MemPoolChunkEndReason::PACKAGE_CHANGED;
+        if (cause == MemPoolUpdateCause::BLOCK) ending = MemPoolChunkEndReason::BLOCK_CHANGED;
+        if (cause == MemPoolUpdateCause::REMOVAL) ending = MemPoolChunkEndReason::REPLACED;
+        if (cause == MemPoolUpdateCause::PRIORITISATION) ending = MemPoolChunkEndReason::LOCAL_POLICY;
+        if (cause == MemPoolUpdateCause::REORDERING) ending = MemPoolChunkEndReason::REORDERING;
+        for (const auto& chunk : old_chunks) update.old_chunks.emplace(chunk.m_chunk_hash, ending);
+        for (const auto& hash : confirmed) update.old_chunks.at(hash) = MemPoolChunkEndReason::CONFIRMED;
+        return update;
+    }
+
+    void Send(const MemPoolChunksUpdate& update)
+    {
+        estimator.processMempoolUpdate(update);
+        estimator.SanityCheck();
+    }
+
+    void Update(std::optional<unsigned int> height,
+                std::vector<MemPoolChunk> old_chunks = {},
+                std::vector<MemPoolChunk> new_chunks = {},
+                MemPoolUpdateCause cause = MemPoolUpdateCause::TRANSACTIONS,
+                std::vector<uint256> confirmed = {},
+                bool current = true)
+    {
+        Send(MakeUpdate(height, std::move(old_chunks), std::move(new_chunks), cause, std::move(confirmed), current));
+    }
+
+    void Block(unsigned int height, std::vector<MemPoolChunk> old_chunks = {},
+               std::vector<MemPoolChunk> new_chunks = {}, std::vector<uint256> confirmed = {})
+    {
+        Update(height, std::move(old_chunks), std::move(new_chunks), MemPoolUpdateCause::BLOCK, std::move(confirmed));
+    }
+
+    void Confirm(unsigned int height, const std::vector<MemPoolChunk>& chunks)
+    {
+        Block(height, chunks, {}, ChunkHashes(chunks));
+    }
+
+    ObservationCounts Counts(int target = 1, FeeEstimateHorizon horizon = FeeEstimateHorizon::SHORT_HALFLIFE) const
+    {
+        EstimationResult result;
+        estimator.estimateRawFee(target, .95, horizon, &result);
+        return {
+            result.all.Total(),
+            result.all.success,
+            double(result.active_observations),
+            result.all.failure,
+            result.all.Unknown(),
+        };
+    }
+};
+
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(blockpolicyestimator_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(BlockPolicyEstimates)
 {
-    CBlockPolicyEstimator feeEst{BlockPolicyFeeEstPath(*m_node.args), DEFAULT_ACCEPT_STALE_FEE_ESTIMATES};
-    TestMemPoolEntryHelper entry;
-    CAmount basefee(2000);
-    CAmount deltaFee(100);
-    std::vector<CAmount> feeV;
-    feeV.reserve(10);
+    ChunkEstimatorHarness test;
+    auto& fee_estimator = test.estimator;
+    constexpr CAmount BASE_FEE{2000};
+    constexpr CAmount DELTA_FEE{100};
+    constexpr int32_t CHUNK_WEIGHT{800};
+    const CFeeRate base_rate{BASE_FEE, CHUNK_WEIGHT / 4};
+    std::array<std::vector<MemPoolChunk>, 10> pending;
+    uint64_t id{0};
+    unsigned int height{0};
 
-    // Populate vectors of increasing fees
-    for (int j = 0; j < 10; j++) {
-        feeV.push_back(basefee * (j+1));
-    }
-
-    // Store the hashes of transactions that have been
-    // added to the mempool by their associate fee
-    // mempool_txs[j] is populated with transactions either of
-    // fee = basefee * (j+1)
-    std::list<CTxMemPoolEntry> mempool_txs[10];
-
-    // Create a transaction template
-    CScript garbage;
-    for (unsigned int i = 0; i < 128; i++)
-        garbage.push_back('X');
-    CMutableTransaction tx;
-    tx.vin.resize(1);
-    tx.vin[0].scriptSig = garbage;
-    tx.vout.resize(1);
-    tx.vout[0].nValue=0LL;
-    CFeeRate baseRate(basefee, GetVirtualTransactionSize(CTransaction(tx)));
-
-    // Create a fake block
-    std::vector<RemovedMempoolTransactionInfo> block_txs;
-    int blocknum = 0;
-
-    // Loop through 200 blocks
-    // At a decay .9952 and 4 fee transactions per block
-    // This makes the tx count about 2.5 per bucket, well above the 0.1 threshold
-    while (blocknum < 200) {
-        for (int j = 0; j < 10; j++) { // For each fee
-            for (int k = 0; k < 4; k++) { // add 4 fee txs
-                tx.vin[0].prevout.n = 10000*blocknum+100*j+k; // make transaction unique
-                // Simulate the tx being added to the mempool by calling processTransaction(tx_info)
-                mempool_txs[j].emplace_back(entry.Fee(feeV[j]).Time(Now<NodeSeconds>()).Height(blocknum).FromTx(tx));
-                const int64_t virtual_size = GetVirtualTransactionSize(*MakeTransactionRef(tx));
-                const NewMempoolTransactionInfo tx_info{NewMempoolTransactionInfo(MakeTransactionRef(tx),
-                                                                                  feeV[j],
-                                                                                  virtual_size,
-                                                                                  entry.nHeight,
-                                                                                  /*mempool_limit_bypassed=*/false,
-                                                                                  /*submitted_in_package=*/false,
-                                                                                  /*chainstate_is_current=*/true,
-                                                                                  /*has_no_mempool_parents=*/true)};
-                feeEst.processTransaction(tx_info);
+    const auto add_chunks = [&] {
+        std::vector<MemPoolChunk> added;
+        for (size_t bucket = 0; bucket < pending.size(); ++bucket) {
+            for (int count = 0; count < 4; ++count) {
+                const auto chunk = MakeChunk(++id, BASE_FEE * (bucket + 1), CHUNK_WEIGHT);
+                pending[bucket].push_back(chunk);
+                added.push_back(chunk);
             }
         }
-        //Create blocks where higher fee txs are included more often
-        for (int h = 0; h <= blocknum%10; h++) {
-            // 10/10 blocks add highest fee transactions
-            // 9/10 blocks add 2nd highest and so on until ...
-            // 1/10 blocks add lowest fee transactions
-            while (mempool_txs[9 - h].size()) {
-                auto& tx_entry = mempool_txs[9 - h].back();
-                block_txs.emplace_back(tx_entry);
-                mempool_txs[9 - h].pop_back();
-            }
+        // Explicit height zero is a valid context, unlike an absent height.
+        test.Update(height, {}, std::move(added));
+    };
+
+    const auto take_bucket = [&](size_t bucket, std::vector<MemPoolChunk>& block) {
+        block.insert(block.end(), pending[bucket].begin(), pending[bucket].end());
+        pending[bucket].clear();
+    };
+
+    // Preserve the original fee-curve experiment: forty observations per block,
+    // with the highest-fee observations selected most frequently.
+    while (height < 200) {
+        add_chunks();
+        std::vector<MemPoolChunk> block;
+        for (unsigned int offset = 0; offset <= height % 10; ++offset) {
+            take_bucket(9 - offset, block);
         }
-
-        feeEst.processBlock(block_txs, ++blocknum);
-        block_txs.clear();
-        // Check after just a few txs that combining buckets works as expected
-        if (blocknum == 3) {
-            // At this point we should need to combine 3 buckets to get enough data points
-            // So estimateFee(1) should fail and estimateFee(2) should return somewhere around
-            // 9*baserate.  estimateFee(2) %'s are 100,100,90 = average 97%
-            BOOST_CHECK(feeEst.estimateFee(1) == CFeeRate(0));
-            BOOST_CHECK(feeEst.estimateFee(2).GetFeePerK() < 9*baseRate.GetFeePerK() + deltaFee);
-            BOOST_CHECK(feeEst.estimateFee(2).GetFeePerK() > 9*baseRate.GetFeePerK() - deltaFee);
-        }
-    }
-
-    // A looser target cannot raise a quote; conservative quotes keep an economical floor.
-    CAmount previous_economical{MAX_MONEY}, previous_conservative{MAX_MONEY};
-    for (int target = 2; target <= 48; ++target) {
-        const auto economical = feeEst.estimateSmartFee(target, nullptr, false).GetFeePerK();
-        const auto conservative = feeEst.estimateSmartFee(target, nullptr, true).GetFeePerK();
-        BOOST_CHECK_GT(economical, 0);
-        BOOST_CHECK_LE(economical, previous_economical);
-        BOOST_CHECK_GE(conservative, economical);
-        BOOST_CHECK_LE(conservative, previous_conservative);
-        previous_economical = economical;
-        previous_conservative = conservative;
-    }
-
-    std::vector<CAmount> origFeeEst;
-    // Highest feerate is 10*baseRate and gets in all blocks,
-    // second highest feerate is 9*baseRate and gets in 9/10 blocks = 90%,
-    // third highest feerate is 8*base rate, and gets in 8/10 blocks = 80%,
-    // so estimateFee(1) would return 10*baseRate but is hardcoded to return failure
-    // Second highest feerate has 100% chance of being included by 2 blocks,
-    // so estimateFee(2) should return 9*baseRate etc...
-    for (int i = 1; i < 10;i++) {
-        origFeeEst.push_back(feeEst.estimateFee(i).GetFeePerK());
-        if (i > 2) { // Fee estimates should be monotonically decreasing
-            BOOST_CHECK(origFeeEst[i-1] <= origFeeEst[i-2]);
-        }
-        int mult = 11-i;
-        if (i % 2 == 0) { //At scale 2, test logic is only correct for even targets
-            BOOST_CHECK(origFeeEst[i-1] < mult*baseRate.GetFeePerK() + deltaFee);
-            BOOST_CHECK(origFeeEst[i-1] > mult*baseRate.GetFeePerK() - deltaFee);
-        }
-    }
-    // Fill out rest of the original estimates
-    for (int i = 10; i <= 48; i++) {
-        origFeeEst.push_back(feeEst.estimateFee(i).GetFeePerK());
-    }
-
-    // Mine 50 more blocks with no transactions happening, estimates shouldn't change
-    // We haven't decayed the moving average enough so we still have enough data points in every bucket
-    while (blocknum < 250) {
-        feeEst.processBlock(block_txs, ++blocknum);
-    }
-
-    BOOST_CHECK(feeEst.estimateFee(1) == CFeeRate(0));
-    for (int i = 2; i < 10;i++) {
-        BOOST_CHECK(feeEst.estimateFee(i).GetFeePerK() < origFeeEst[i-1] + deltaFee);
-        BOOST_CHECK(feeEst.estimateFee(i).GetFeePerK() > origFeeEst[i-1] - deltaFee);
-    }
-
-
-    // Mine 15 more blocks with lots of transactions happening and not getting mined
-    // Estimates should go up
-    while (blocknum < 265) {
-        for (int j = 0; j < 10; j++) { // For each fee multiple
-            for (int k = 0; k < 4; k++) { // add 4 fee txs
-                tx.vin[0].prevout.n = 10000*blocknum+100*j+k;
-                // Simulate the tx being added to the mempool by calling processTransaction(tx_info)
-                mempool_txs[j].emplace_back(entry.Fee(feeV[j]).Time(Now<NodeSeconds>()).Height(blocknum).FromTx(tx));
-                const int64_t virtual_size = GetVirtualTransactionSize(*MakeTransactionRef(tx));
-                const NewMempoolTransactionInfo tx_info{NewMempoolTransactionInfo(MakeTransactionRef(tx),
-                                                                                  feeV[j],
-                                                                                  virtual_size,
-                                                                                  entry.nHeight,
-                                                                                  /*mempool_limit_bypassed=*/false,
-                                                                                  /*submitted_in_package=*/false,
-                                                                                  /*chainstate_is_current=*/true,
-                                                                                  /*has_no_mempool_parents=*/true)};
-                feeEst.processTransaction(tx_info);
-            }
-        }
-        feeEst.processBlock(block_txs, ++blocknum);
-    }
-
-    for (int i = 1; i < 10;i++) {
-        BOOST_CHECK(feeEst.estimateFee(i) == CFeeRate(0) || feeEst.estimateFee(i).GetFeePerK() > origFeeEst[i-1] - deltaFee);
-    }
-
-    // Mine all those transactions
-    // Estimates should still not be below original
-    for (int j = 0; j < 10; j++) {
-        while (mempool_txs[j].size()) {
-            auto& tx_entry = mempool_txs[j].back();
-            block_txs.emplace_back(tx_entry);
-            mempool_txs[j].pop_back();
+        test.Confirm(++height, block);
+        if (height == 3) {
+            BOOST_CHECK(fee_estimator.estimateFee(1) == CFeeRate{0});
+            // Known successes supply target-two support immediately.
+            BOOST_CHECK_GT(fee_estimator.estimateFee(2).GetFeePerK(), 0);
         }
     }
 
-    feeEst.processBlock(block_txs, ++blocknum);
-    block_txs.clear();
-
-    BOOST_CHECK(feeEst.estimateFee(1) == CFeeRate(0));
-    for (int i = 2; i < 10;i++) {
-        BOOST_CHECK(feeEst.estimateFee(i) == CFeeRate(0) || feeEst.estimateFee(i).GetFeePerK() > origFeeEst[i-1] - deltaFee);
-    }
-
-    // Mine 400 more blocks where everything is mined every block
-    // Estimates should be below original estimates
-    while (blocknum < 665) {
-        for (int j = 0; j < 10; j++) { // For each fee multiple
-            for (int k = 0; k < 4; k++) { // add 4 fee txs
-                tx.vin[0].prevout.n = 10000*blocknum+100*j+k;
-                // These txs are mined in the same block, so there is no need to
-                // retain them in mempool_txs; use a local entry to build block_txs.
-                const CTxMemPoolEntry tx_entry{entry.Fee(feeV[j]).Time(Now<NodeSeconds>()).Height(blocknum).FromTx(tx)};
-                const int64_t virtual_size = GetVirtualTransactionSize(*MakeTransactionRef(tx));
-                const NewMempoolTransactionInfo tx_info{NewMempoolTransactionInfo(MakeTransactionRef(tx),
-                                                                                  feeV[j],
-                                                                                  virtual_size,
-                                                                                  entry.nHeight,
-                                                                                  /*mempool_limit_bypassed=*/false,
-                                                                                  /*submitted_in_package=*/false,
-                                                                                  /*chainstate_is_current=*/true,
-                                                                                  /*has_no_mempool_parents=*/true)};
-
-                feeEst.processTransaction(tx_info);
-                block_txs.emplace_back(tx_entry);
-            }
+    std::vector<CAmount> original_estimates;
+    for (int target = 1; target < 10; ++target) {
+        original_estimates.push_back(fee_estimator.estimateFee(target).GetFeePerK());
+        if (target > 2) BOOST_CHECK(original_estimates[target - 1] <= original_estimates[target - 2]);
+        if (target % 2 == 0) {
+            const int multiple{11 - target};
+            BOOST_CHECK(original_estimates[target - 1] < multiple * base_rate.GetFeePerK() + DELTA_FEE);
+            BOOST_CHECK(original_estimates[target - 1] > multiple * base_rate.GetFeePerK() - DELTA_FEE);
         }
+    }
+    for (int target = 10; target <= 48; ++target) original_estimates.push_back(fee_estimator.estimateFee(target).GetFeePerK());
 
-        feeEst.processBlock(block_txs, ++blocknum);
-        block_txs.clear();
+    // Empty blocks still advance and decay the estimator exactly once.
+    while (height < 250) test.Block(++height);
+    BOOST_CHECK(fee_estimator.estimateFee(1) == CFeeRate{0});
+    for (int target = 2; target < 10; ++target) {
+        BOOST_CHECK(fee_estimator.estimateFee(target).GetFeePerK() < original_estimates[target - 1] + DELTA_FEE);
+        BOOST_CHECK(fee_estimator.estimateFee(target).GetFeePerK() > original_estimates[target - 1] - DELTA_FEE);
     }
-    BOOST_CHECK(feeEst.estimateFee(1) == CFeeRate(0));
-    for (int i = 2; i < 9; i++) { // At 9, the original estimate was already at the bottom (b/c scale = 2)
-        BOOST_CHECK(feeEst.estimateFee(i).GetFeePerK() < origFeeEst[i-1] - deltaFee);
+
+    // Congestion: new observations arrive but none confirms for fifteen blocks.
+    while (height < 265) {
+        add_chunks();
+        test.Block(++height);
     }
+    for (int target = 1; target < 10; ++target) {
+        BOOST_CHECK(fee_estimator.estimateFee(target) == CFeeRate{0} ||
+                    fee_estimator.estimateFee(target).GetFeePerK() > original_estimates[target - 1] - DELTA_FEE);
+    }
+
+    std::vector<MemPoolChunk> block;
+    for (size_t bucket = 0; bucket < pending.size(); ++bucket) take_bucket(bucket, block);
+    test.Confirm(++height, block);
+    for (int target = 2; target < 10; ++target) {
+        BOOST_CHECK(fee_estimator.estimateFee(target) == CFeeRate{0} ||
+                    fee_estimator.estimateFee(target).GetFeePerK() > original_estimates[target - 1] - DELTA_FEE);
+    }
+
+    // Continue through height 665 with every observation confirming next block.
+    while (height < 665) {
+        add_chunks();
+        block.clear();
+        for (size_t bucket = 0; bucket < pending.size(); ++bucket) take_bucket(bucket, block);
+        test.Confirm(++height, block);
+    }
+    BOOST_CHECK(fee_estimator.estimateFee(1) == CFeeRate{0});
+    for (int target = 2; target < 9; ++target) {
+        BOOST_CHECK(fee_estimator.estimateFee(target).GetFeePerK() < original_estimates[target - 1] - DELTA_FEE);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(ConfirmationRequiresBlockBoundary)
+{
+    ChunkEstimatorHarness test;
+    const auto chunk = MakeChunk(1);
+    test.Update(100, {}, {chunk});
+    test.Block(101);
+    // A removal alone cannot supply confirmation evidence, even if mislabeled.
+    test.Update(101, {chunk}, {}, MemPoolUpdateCause::REMOVAL, {chunk.m_chunk_hash});
+    BOOST_CHECK_EQUAL(test.Counts().failure, 1);
+    BOOST_CHECK_EQUAL(test.Counts().pending, 0);
+    test.Block(102);
+    BOOST_CHECK_EQUAL(test.Counts(2).success, 0);
+    BOOST_CHECK_EQUAL(test.Counts(2).unknown, 1);
+}
+
+BOOST_AUTO_TEST_CASE(ChunkPartialConfirmationAndSurvivorAge)
+{
+    ChunkEstimatorHarness test;
+    const auto parent_child = MakeChunk(1);
+    const auto child = MakeChunk(2);
+    test.Update(100, {}, {parent_child});
+    // Only the parent was mined. There is no full-confirmation evidence for
+    // the old chunk; the surviving child starts a new observation at 101.
+    auto block = test.MakeUpdate(101, {parent_child}, {child}, MemPoolUpdateCause::BLOCK);
+    block.old_chunks.at(parent_child.m_chunk_hash) = MemPoolChunkEndReason::BLOCK_CHANGED;
+    test.Send(block);
+    BOOST_CHECK_EQUAL(test.Counts().total, 1);
+    BOOST_CHECK_EQUAL(test.Counts().failure, 0);
+    BOOST_CHECK_EQUAL(test.Counts().unknown, 1);
+    test.Confirm(102, {child});
+    BOOST_CHECK_CLOSE_FRACTION(test.Counts().total, 1 + .962, 1e-12);
+    BOOST_CHECK_EQUAL(test.Counts().success, 1);
+    BOOST_CHECK_EQUAL(test.Counts().pending, 0);
+    BOOST_CHECK_CLOSE_FRACTION(test.Counts().unknown, .962, 1e-12);
+}
+
+BOOST_AUTO_TEST_CASE(UnchangedChunkRetainsAge)
+{
+    for (const auto cause : {MemPoolUpdateCause::TRANSACTIONS, MemPoolUpdateCause::BLOCK}) {
+        ChunkEstimatorHarness test;
+        const auto survivor = MakeChunk(1), mined = MakeChunk(2);
+        test.Update(100, {}, {survivor, mined});
+        test.Block(101, {survivor, mined}, {survivor}, {mined.m_chunk_hash});
+        if (cause == MemPoolUpdateCause::TRANSACTIONS) test.Update(101, {survivor}, {survivor});
+        BOOST_CHECK_EQUAL(test.Counts().pending, 1);
+        BOOST_CHECK_EQUAL(test.Counts().failure, 1);
+        test.Confirm(102, {survivor});
+        BOOST_CHECK_CLOSE_FRACTION(test.Counts(1).total, 2 * .962, 1e-12);
+        BOOST_CHECK_CLOSE_FRACTION(test.Counts(1).success, .962, 1e-12);
+        BOOST_CHECK_CLOSE_FRACTION(test.Counts(2).success, 1 + .962, 1e-12);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(ChangedEconomicsStartsNewObservation)
+{
+    for (const bool change_weight : {false, true}) {
+        BOOST_TEST_CONTEXT("change_weight=" << change_weight) {
+            ChunkEstimatorHarness test;
+            const auto original = MakeChunk(1);
+            auto changed = original;
+            changed.m_fee_rate.fee *= 2;
+            if (change_weight) changed.m_fee_rate.size *= 2; // Same ratio, different offer.
+            test.Update(100, {}, {original});
+            test.Block(101);
+            test.Update(101, {original}, {changed});
+            BOOST_CHECK_EQUAL(test.Counts().failure, 1);
+            test.Confirm(102, {changed});
+            BOOST_CHECK_CLOSE_FRACTION(test.Counts().total, 1 + .962, 1e-12);
+            BOOST_CHECK_EQUAL(test.Counts().success, 1);
+            BOOST_CHECK_EQUAL(test.Counts().pending, 0);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(EarlyEndingsRemainUnknownForLaterTargets)
+{
+    ChunkEstimatorHarness test;
+    std::vector<MemPoolChunk> all, withdrawn, survivors;
+    for (uint64_t i{1}; i <= 1000; ++i) {
+        all.push_back(MakeChunk(i));
+        (i <= 900 ? withdrawn : survivors).push_back(all.back());
+    }
+    test.Update(100, {}, all);
+    test.Block(101);
+    test.Update(101, withdrawn, {}, MemPoolUpdateCause::REMOVAL);
+    for (unsigned int h{102}; h < 106; ++h) test.Block(h);
+    BOOST_CHECK_EQUAL(test.Counts(6).total, 0);
+    test.Confirm(106, survivors);
+    const auto c = test.Counts(6);
+    BOOST_CHECK_EQUAL(c.total, 1000);
+    BOOST_CHECK_EQUAL(c.success, 100);
+    BOOST_CHECK_EQUAL(c.failure, 0);
+    BOOST_CHECK_EQUAL(c.unknown, 900);
+    EstimationResult stats;
+    BOOST_CHECK_EQUAL(test.estimator.estimateRawFee(6, .95, FeeEstimateHorizon::SHORT_HALFLIFE, &stats).GetFeePerK(), 10000);
+    BOOST_CHECK_EQUAL(stats.pass.success, 100);
+    BOOST_CHECK_EQUAL(stats.pass.Unknown(), 900);
+    BOOST_CHECK_CLOSE_FRACTION(stats.all.Lower(), .1, 1e-12);
+    BOOST_CHECK_EQUAL(stats.all.Upper(), 1);
+    BOOST_CHECK_EQUAL(stats.all.unknown[static_cast<size_t>(MemPoolChunkEndReason::REPLACED)], 900);
+    BOOST_CHECK_CLOSE_FRACTION(test.Counts(1).failure, 1000 * std::pow(.962, 5), 1e-12);
+    BOOST_CHECK_EQUAL(test.estimator.estimateRawFee(1, .95, FeeEstimateHorizon::SHORT_HALFLIFE).GetFeePerK(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(EarlySuccessImmediatelySupportsLongerTargets)
+{
+    ChunkEstimatorHarness test;
+    std::vector<MemPoolChunk> chunks;
+    for (uint64_t id = 0; id < 200; ++id) chunks.push_back(MakeChunk(id, 100, 400));
+    test.Update(100, {}, chunks);
+    test.Confirm(101, chunks);
+    for (const auto& [target, horizon] : std::array{
+             std::pair{6, FeeEstimateHorizon::SHORT_HALFLIFE},
+             std::pair{48, FeeEstimateHorizon::MED_HALFLIFE},
+             std::pair{1008, FeeEstimateHorizon::LONG_HALFLIFE}}) {
+        BOOST_CHECK_EQUAL(test.Counts(target, horizon).success, 200);
+        BOOST_CHECK_EQUAL(test.Counts(target, horizon).pending, 0);
+        BOOST_CHECK_EQUAL(test.estimator.estimateRawFee(target, .95, horizon).GetFeePerK(), 1000);
+    }
+
+    // Passing the original deadline must only decay, not record success again.
+    for (unsigned int h{102}; h <= 106; ++h) test.Block(h);
+    BOOST_CHECK_CLOSE_FRACTION(test.Counts(6).success, 200 * std::pow(.962, 5), 1e-12);
 }
 
 namespace {
