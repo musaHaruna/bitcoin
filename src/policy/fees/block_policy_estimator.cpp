@@ -114,6 +114,12 @@ void ChunkConfirmStats::Add(Bucket& dest, const Bucket& source)
     for (size_t i{0}; i < NUM_CHUNK_END_REASONS; ++i) dest.unknown[i] += source.unknown[i];
 }
 
+void ChunkConfirmStats::ReadDouble(AutoFile& file, double& value)
+{
+    file >> Using<EncodedDoubleFormatter>(value);
+    if (!std::isfinite(value) || value < 0) throw std::runtime_error("Invalid cohort statistic");
+}
+
 void ChunkConfirmStats::Reset()
 {
     m_cohorts.clear();
@@ -277,6 +283,78 @@ double ChunkConfirmStats::EstimateMedianVal(int target, double sufficient, doubl
         result->cohort_heights = m_cohorts.size();
     }
     return median;
+}
+
+void ChunkConfirmStats::Write(AutoFile& file, unsigned int height) const
+{
+    file << Using<EncodedDoubleFormatter>(decay) << scale << uint32_t(m_rows.size());
+    for (const auto& row : m_rows) for (const auto& cell : row) {
+        file << Using<EncodedDoubleFormatter>(cell.outcomes.success)
+             << Using<EncodedDoubleFormatter>(cell.outcomes.failure)
+             << Using<EncodedDoubleFormatter>(cell.fee_sum);
+        for (const auto value : cell.outcomes.unknown) file << Using<EncodedDoubleFormatter>(value);
+    }
+    // Match EndChunk's zero-opportunity exclusion in the saved view too.
+    // A periodic save must not change the running cohort or active identities.
+    file << uint32_t(m_cohorts.size() - m_cohorts.contains(height));
+    for (const auto& [birth, by_bucket] : m_cohorts) {
+        if (birth == height) continue;
+        file << birth << uint32_t(by_bucket.size());
+        for (const auto& [bucket, original] : by_bucket) {
+            auto cohort = original;
+            // Active observations cannot be resumed across downtime. Retain
+            // unknown diagnostics, but exclude their fees from future estimates.
+            cohort.unknown[static_cast<size_t>(MemPoolChunkEndReason::OBSERVATION_LOST)] += cohort.Active();
+            cohort.fee_sum = 0;
+            file << bucket << cohort.count;
+            for (const auto count : cohort.unknown) file << count;
+            file << Using<EncodedDoubleFormatter>(cohort.fee_sum);
+        }
+    }
+}
+
+void ChunkConfirmStats::Read(AutoFile& file, size_t num_buckets, unsigned int best_height)
+{
+    double file_decay;
+    unsigned int file_scale;
+    uint32_t periods;
+    ReadDouble(file, file_decay);
+    file >> file_scale >> periods;
+    if (file_decay != decay || file_scale != scale || periods != m_rows.size()) throw std::runtime_error("Invalid cohort horizon");
+    m_rows.assign(periods, std::vector<Cell>(num_buckets));
+    for (auto& row : m_rows) for (auto& cell : row) {
+        ReadDouble(file, cell.outcomes.success);
+        ReadDouble(file, cell.outcomes.failure);
+        ReadDouble(file, cell.fee_sum);
+        for (auto& value : cell.outcomes.unknown) ReadDouble(file, value);
+        if (cell.outcomes.unknown[0] != 0 || !std::isfinite(cell.outcomes.Total()) ||
+            (cell.outcomes.Known() == 0 && cell.fee_sum != 0)) throw std::runtime_error("Invalid cohort outcomes");
+    }
+    uint32_t cohorts;
+    file >> cohorts;
+    if (cohorts > GetMaxConfirms()) throw std::runtime_error("Too many pending cohorts");
+    for (uint32_t i{0}; i < cohorts; ++i) {
+        unsigned int birth;
+        uint32_t entries;
+        file >> birth >> entries;
+        if (birth > best_height || best_height - birth >= GetMaxConfirms() || entries == 0 || entries > num_buckets || m_cohorts.contains(birth)) throw std::runtime_error("Invalid pending cohort");
+        auto& by_bucket = m_cohorts[birth];
+        for (uint32_t j{0}; j < entries; ++j) {
+            unsigned int bucket;
+            Cohort cohort;
+            file >> bucket >> cohort.count;
+            for (auto& count : cohort.unknown) file >> count;
+            ReadDouble(file, cohort.fee_sum);
+            if (bucket >= num_buckets || by_bucket.contains(bucket) || cohort.count == 0 || cohort.unknown[0] != 0) throw std::runtime_error("Invalid pending cohort bucket");
+            uint64_t remaining = cohort.count;
+            for (const auto value : cohort.unknown) {
+                if (value > remaining) throw std::runtime_error("Invalid pending outcome count");
+                remaining -= value;
+            }
+            if (remaining != 0 || cohort.fee_sum != 0) throw std::runtime_error("Persisted active observation");
+            by_bucket.emplace(bucket, cohort);
+        }
+    }
 }
 
 /**

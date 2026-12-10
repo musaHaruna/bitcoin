@@ -5,6 +5,7 @@
 #include <policy/fees/block_policy_estimator.h>
 #include <policy/fees/estimator_args.h>
 #include <policy/policy.h>
+#include <streams.h>
 #include <test/util/setup_common.h>
 #include <test/util/txmempool.h>
 #include <txmempool.h>
@@ -14,6 +15,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstdio>
 #include <map>
 
 BOOST_FIXTURE_TEST_SUITE(blockpolicyestimator_tests, ChainTestingSetup)
@@ -402,6 +404,50 @@ BOOST_AUTO_TEST_CASE(scaled_deadlines_and_bounded_retention)
     scaled.Reset();
     scaled.EstimateMedianVal(6, 0.01, 0.95, &result);
     BOOST_CHECK_EQUAL(result.all.Total(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(saved_pending_outcomes_become_unknown)
+{
+    const auto bucket = stats.NewChunk(100, 900);
+    stats.NewChunk(100, 600);
+    stats.EndChunk(100, 101, bucket, 900, MemPoolChunkEndReason::CONFIRMED);
+    stats.Mature(100, 101);
+    stats.NewChunk(101, 1000);
+    AutoFile file{std::tmpfile()};
+    BOOST_REQUIRE(!file.IsNull());
+    stats.Write(file, 101);
+    file.seek(0, SEEK_SET);
+    ChunkStatsFixture restored;
+    restored.stats.Read(file, buckets.size(), 101);
+    restored.stats.CheckPending({}, 101);
+    BOOST_CHECK_EQUAL(restored.stats.CohortHeights(), 1U);
+    BOOST_CHECK_EQUAL(restored.At(1).all.success, 1);
+    BOOST_CHECK_EQUAL(restored.At(1).all.failure, 1);
+    BOOST_CHECK_EQUAL(restored.stats.EstimateMedianVal(1, 0.01, 0.50, nullptr), 750);
+    restored.stats.UpdateMovingAverages(1);
+    restored.stats.Mature(101, 102);
+    BOOST_CHECK_EQUAL(restored.At(2).all.success, 0.5);
+    BOOST_CHECK_EQUAL(restored.At(2).all.failure, 0);
+    BOOST_CHECK_EQUAL(restored.At(2).all.Unknown(), 1);
+    BOOST_CHECK_EQUAL(restored.stats.EstimateMedianVal(2, 0.01, 0.95, nullptr), 900);
+
+    // Saving must leave live identities and their future outcomes untouched.
+    stats.CheckPending({{100, {{bucket, 1}}}, {101, {{bucket, 1}}}}, 101);
+    stats.UpdateMovingAverages(1);
+    stats.Mature(101, 102);
+    BOOST_CHECK_EQUAL(At(2).all.failure, 1);
+    BOOST_CHECK_EQUAL(At(2).all.Unknown(), 0);
+    BOOST_CHECK_EQUAL(stats.EstimateMedianVal(2, 0.01, 0.30, nullptr), 700);
+
+    // Once the saved pending cohort expires, the already saved success must
+    // only have decayed; it must never be resurrected at a later deadline.
+    restored.stats.UpdateMovingAverages(2);
+    restored.stats.Mature(102, 104);
+    BOOST_CHECK_EQUAL(restored.stats.CohortHeights(), 0U);
+    BOOST_CHECK_EQUAL(restored.At(4).all.success, 0.125);
+    BOOST_CHECK_EQUAL(restored.At(4).all.Unknown(), 1);
+    BOOST_CHECK_EQUAL(restored.stats.EstimateMedianVal(4, 0.01, 0.95, nullptr), 900);
+    BOOST_REQUIRE_EQUAL(file.fclose(), 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -102,6 +102,7 @@ private:
     std::map<unsigned int, std::map<unsigned int, Cohort>> m_cohorts;
 
     static void Add(Bucket& dest, const Bucket& source);
+    static void ReadDouble(AutoFile& file, double& value);
 
 public:
     /** Sorted bucket bounds must outlive this object. */
@@ -120,6 +121,8 @@ public:
     bool Mature(unsigned int previous, unsigned int height);
     void CheckPending(const std::map<unsigned int, std::map<unsigned int, uint64_t>>& expected, unsigned int height) const;
     double EstimateMedianVal(int target, double sufficient, double threshold, Result* result) const;
+    void Write(AutoFile& file, unsigned int height) const;
+    void Read(AutoFile& file, size_t num_buckets, unsigned int best_height);
 };
 
 /* Identifier for each of the 3 different TxConfirmStats which will track
