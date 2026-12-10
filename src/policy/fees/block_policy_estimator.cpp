@@ -808,69 +808,6 @@ unsigned int CBlockPolicyEstimator::MaxUsableEstimate() const
  * time horizon which tracks confirmations up to the desired target.  If
  * checkShorterHorizon is requested, also allow short time horizon estimates
  * for a lower target to reduce the given answer */
-double CBlockPolicyEstimator::estimateCombinedFee(unsigned int confTarget, double successThreshold, bool checkShorterHorizon, EstimationResult *result) const
-{
-    double estimate = -1;
-    if (confTarget >= 1 && confTarget <= longStats->GetMaxConfirms()) {
-        // Find estimate from shortest time horizon possible
-        if (confTarget <= shortStats->GetMaxConfirms()) { // short horizon
-            estimate = shortStats->EstimateMedianVal(confTarget, SUFFICIENT_TXS_SHORT, successThreshold, nBestSeenHeight, result);
-        }
-        else if (confTarget <= feeStats->GetMaxConfirms()) { // medium horizon
-            estimate = feeStats->EstimateMedianVal(confTarget, SUFFICIENT_FEETXS, successThreshold, nBestSeenHeight, result);
-        }
-        else { // long horizon
-            estimate = longStats->EstimateMedianVal(confTarget, SUFFICIENT_FEETXS, successThreshold, nBestSeenHeight, result);
-        }
-        if (checkShorterHorizon) {
-            EstimationResult tempResult;
-            // If a lower confTarget from a more recent horizon returns a lower answer use it.
-            if (confTarget > feeStats->GetMaxConfirms()) {
-                double medMax = feeStats->EstimateMedianVal(feeStats->GetMaxConfirms(), SUFFICIENT_FEETXS, successThreshold, nBestSeenHeight, &tempResult);
-                if (medMax > 0 && (estimate == -1 || medMax < estimate)) {
-                    estimate = medMax;
-                    if (result) *result = tempResult;
-                }
-            }
-            if (confTarget > shortStats->GetMaxConfirms()) {
-                double shortMax = shortStats->EstimateMedianVal(shortStats->GetMaxConfirms(), SUFFICIENT_TXS_SHORT, successThreshold, nBestSeenHeight, &tempResult);
-                if (shortMax > 0 && (estimate == -1 || shortMax < estimate)) {
-                    estimate = shortMax;
-                    if (result) *result = tempResult;
-                }
-            }
-        }
-    }
-    return estimate;
-}
-
-/** Ensure that for a conservative estimate, the DOUBLE_SUCCESS_PCT is also met
- * at 2 * target for any longer time horizons.
- */
-double CBlockPolicyEstimator::estimateConservativeFee(unsigned int doubleTarget, EstimationResult *result) const
-{
-    double estimate = -1;
-    EstimationResult tempResult;
-    if (doubleTarget <= shortStats->GetMaxConfirms()) {
-        estimate = feeStats->EstimateMedianVal(doubleTarget, SUFFICIENT_FEETXS, DOUBLE_SUCCESS_PCT, nBestSeenHeight, result);
-    }
-    if (doubleTarget <= feeStats->GetMaxConfirms()) {
-        double longEstimate = longStats->EstimateMedianVal(doubleTarget, SUFFICIENT_FEETXS, DOUBLE_SUCCESS_PCT, nBestSeenHeight, &tempResult);
-        if (longEstimate > estimate) {
-            estimate = longEstimate;
-            if (result) *result = tempResult;
-        }
-    }
-    return estimate;
-}
-
-/** estimateSmartFee returns the max of the feerates calculated with a 60%
- * threshold required at target / 2, an 85% threshold required at target and a
- * 95% threshold required at 2 * target.  Each calculation is performed at the
- * shortest time horizon which tracks the required target.  Conservative
- * estimates, however, required the 95% threshold at 2 * target be met for any
- * longer time horizons also.
- */
 CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation *feeCalc, bool conservative) const
 {
     LOCK(m_cs_fee_estimator);
@@ -880,10 +817,6 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
 
     feeCalc->desiredTarget = confTarget;
     feeCalc->returnedTarget = confTarget;
-    feeCalc->best_height = nBestSeenHeight;
-
-    double median = -1;
-    EstimationResult tempResult;
 
     // Return failure if trying to analyze a target we're not tracking
     if (confTarget <= 0 || (unsigned int)confTarget > longStats->GetMaxConfirms()) {
@@ -901,63 +834,112 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
 
     if (confTarget <= 1) return CFeeRate(0); // error condition
 
-    assert(confTarget > 0); //estimateCombinedFee and estimateConservativeFee take unsigned ints
-    /** true is passed to estimateCombined fee for target/2 and target so
-     * that we check the max confirms for shorter time horizons as well.
-     * This is necessary to preserve monotonically increasing estimates.
-     * For non-conservative estimates we do the same thing for 2*target, but
-     * for conservative estimates we want to skip these shorter horizons
-     * checks for 2*target because we are taking the max over all time
-     * horizons so we already have monotonically increasing estimates and
-     * the purpose of conservative estimates is not to let short term
-     * fluctuations lower our estimates by too much.
-     *
-     * Note: In certain rare edge cases, monotonically increasing estimates may
-     * not be guaranteed. Specifically, given two targets N and M, where M > N,
-     * if a sub-estimate for target N fails to return a valid fee rate, while
-     * target M has valid fee rate for that sub-estimate, target M may result
-     * in a higher fee rate estimate than target N.
-     *
-     * See: https://github.com/bitcoin/bitcoin/issues/11800#issuecomment-349697807
-     */
-    double halfEst = estimateCombinedFee(confTarget/2, HALF_SUCCESS_PCT, true, &tempResult);
-    feeCalc->est = tempResult;
-    feeCalc->reason = BlockPolicyEstimateReason::HALF_ESTIMATE;
-    median = halfEst;
-    double actualEst = estimateCombinedFee(confTarget, SUCCESS_PCT, true, &tempResult);
-    if (actualEst > median) {
-        median = actualEst;
-        feeCalc->est = tempResult;
-        feeCalc->reason = BlockPolicyEstimateReason::FULL_ESTIMATE;
-    }
-    double doubleEst = estimateCombinedFee(2 * confTarget, DOUBLE_SUCCESS_PCT, !conservative, &tempResult);
-    if (doubleEst > median) {
-        median = doubleEst;
-        feeCalc->est = tempResult;
-        feeCalc->reason = BlockPolicyEstimateReason::DOUBLE_ESTIMATE;
-    }
+    const auto best_seen_height = nBestSeenHeight;
 
-    if (conservative || median == -1) {
-        double consEst =  estimateConservativeFee(2 * confTarget, &tempResult);
-        if (consEst > median) {
-            median = consEst;
-            feeCalc->est = tempResult;
-            feeCalc->reason = BlockPolicyEstimateReason::CONSERVATIVE;
+    struct Horizon {
+        const TxConfirmStats& stats;
+        unsigned int scale;
+        double sufficient;
+        std::map<std::pair<unsigned int, double>, double> cache;
+    };
+    Horizon short_horizon{*shortStats, SHORT_SCALE, SUFFICIENT_TXS_SHORT, {}};
+    Horizon medium_horizon{*feeStats, MED_SCALE, SUFFICIENT_FEETXS, {}};
+    Horizon long_horizon{*longStats, LONG_SCALE, SUFFICIENT_FEETXS, {}};
+
+    struct Estimate {
+        double median{-1};
+        const Horizon* horizon{nullptr};
+        unsigned int target{0};
+        double threshold{0};
+    };
+    // Different targets can use the same row. Cache its scalar estimate for
+    // each threshold, limiting candidate bucket scans to (12 + 24 + 42) * 3.
+    const auto estimate = [&](Horizon& horizon, unsigned int target, double threshold) {
+        const unsigned int effective_target = ((target + horizon.scale - 1) / horizon.scale) * horizon.scale;
+        auto [it, inserted] = horizon.cache.try_emplace({effective_target, threshold});
+        if (inserted) {
+            it->second = horizon.stats.EstimateMedianVal(effective_target, horizon.sufficient, threshold, best_seen_height, nullptr);
+        }
+        return Estimate{it->second, &horizon, effective_target, threshold};
+    };
+    // Use the shortest horizon which tracks the target, optionally allowing
+    // its shorter horizons' maximum targets to lower the estimate.
+    const auto combined = [&](unsigned int target, double threshold, bool check_shorter) {
+        if (target < 1 || target > long_horizon.stats.GetMaxConfirms()) return Estimate{};
+        auto& horizon = target <= short_horizon.stats.GetMaxConfirms() ? short_horizon :
+                        target <= medium_horizon.stats.GetMaxConfirms() ? medium_horizon : long_horizon;
+        auto result = estimate(horizon, target, threshold);
+        if (check_shorter) {
+            for (auto* shorter : {&medium_horizon, &short_horizon}) {
+                const auto max_target = shorter->stats.GetMaxConfirms();
+                if (target <= max_target) continue;
+                const auto shorter_estimate = estimate(*shorter, max_target, threshold);
+                if (shorter_estimate.median > 0 && (result.median == -1 || shorter_estimate.median < result.median)) {
+                    result = shorter_estimate;
+                }
+            }
+        }
+        return result;
+    };
+    // Conservative candidates also require the double-target threshold over
+    // every longer horizon, without substituting shorter-horizon estimates.
+    const auto conservative_estimate = [&](unsigned int double_target) {
+        Estimate result;
+        if (double_target <= short_horizon.stats.GetMaxConfirms()) {
+            result = estimate(medium_horizon, double_target, DOUBLE_SUCCESS_PCT);
+        }
+        if (double_target <= medium_horizon.stats.GetMaxConfirms()) {
+            const auto longer = estimate(long_horizon, double_target, DOUBLE_SUCCESS_PCT);
+            if (longer.median > result.median) result = longer;
+        }
+        return result;
+    };
+
+    Estimate best;
+    // Target rows can contain different populations, so complete candidate
+    // estimates need not decrease with the target. A valid tighter candidate
+    // can satisfy a looser request. Descending order keeps the largest target
+    // on ties, and unavailable candidates cannot replace a valid estimate.
+    for (int target = confTarget; target >= 2; --target) {
+        auto candidate = combined(target / 2, HALF_SUCCESS_PCT, true);
+        auto reason = BlockPolicyEstimateReason::HALF_ESTIMATE;
+        const auto consider = [&](const Estimate& next, BlockPolicyEstimateReason next_reason) {
+            if (next.median > candidate.median) {
+                candidate = next;
+                reason = next_reason;
+            }
+        };
+        consider(combined(target, SUCCESS_PCT, true), BlockPolicyEstimateReason::FULL_ESTIMATE);
+        consider(combined(2 * target, DOUBLE_SUCCESS_PCT, true), BlockPolicyEstimateReason::DOUBLE_ESTIMATE);
+        // Complete the economical candidate, including its fallback when no
+        // positive estimate is available. Zero is unavailable to selection too.
+        if (candidate.median <= 0) {
+            consider(conservative_estimate(2 * target), BlockPolicyEstimateReason::CONSERVATIVE);
+        }
+        if (conservative) {
+            // Keep the economical candidate as a floor even when the longer
+            // target rows are unavailable. Adding checks can only raise each
+            // candidate, so taking the minimum preserves the ordering of modes.
+            consider(combined(2 * target, DOUBLE_SUCCESS_PCT, false), BlockPolicyEstimateReason::DOUBLE_ESTIMATE);
+            consider(conservative_estimate(2 * target), BlockPolicyEstimateReason::CONSERVATIVE);
+        }
+        if (target == confTarget || (candidate.median > 0 && (best.median <= 0 || candidate.median < best.median))) {
+            best = candidate;
+            feeCalc->reason = reason;
+            feeCalc->returnedTarget = target;
         }
     }
 
-    if (median < 0) return CFeeRate(0); // error condition
+    // Recompute only the winner's diagnostics instead of caching a full
+    // EstimationResult for every row. Keep requested-target diagnostics on failure.
+    assert(best.horizon);
+    best.horizon->stats.EstimateMedianVal(best.target, best.horizon->sufficient, best.threshold, best_seen_height, &feeCalc->est);
+    if (best.median <= 0) return CFeeRate(0); // error condition
 
-    LogDebug(BCLog::ESTIMATEFEE, "estimateSmartFee Selected feerate: %g Tgt: %d (requested %d) Reason: \"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)",
-             median, feeCalc->returnedTarget, feeCalc->desiredTarget, StringForBlockPolicyEstimateReason(feeCalc->reason), feeCalc->est.decay,
-             feeCalc->est.pass.start, feeCalc->est.pass.end,
-             (feeCalc->est.pass.totalConfirmed + feeCalc->est.pass.inMempool + feeCalc->est.pass.leftMempool) > 0.0 ? 100 * feeCalc->est.pass.withinTarget / (feeCalc->est.pass.totalConfirmed + feeCalc->est.pass.inMempool + feeCalc->est.pass.leftMempool) : 0.0,
-             feeCalc->est.pass.withinTarget, feeCalc->est.pass.totalConfirmed, feeCalc->est.pass.inMempool, feeCalc->est.pass.leftMempool,
-             feeCalc->est.fail.start, feeCalc->est.fail.end,
-             (feeCalc->est.fail.totalConfirmed + feeCalc->est.fail.inMempool + feeCalc->est.fail.leftMempool) > 0.0 ? 100 * feeCalc->est.fail.withinTarget / (feeCalc->est.fail.totalConfirmed + feeCalc->est.fail.inMempool + feeCalc->est.fail.leftMempool) : 0.0,
-             feeCalc->est.fail.withinTarget, feeCalc->est.fail.totalConfirmed, feeCalc->est.fail.inMempool, feeCalc->est.fail.leftMempool);
+    LogDebug(BCLog::ESTIMATEFEE, "estimateSmartFee feerate=%g requested=%d returned=%d reason=%s\n",
+             best.median, feeCalc->desiredTarget, feeCalc->returnedTarget, StringForBlockPolicyEstimateReason(feeCalc->reason));
 
-    return CFeeRate(llround(median));
+    return CFeeRate(llround(best.median));
 }
 
 util::Expected<FeeRateEstimation, FeeRateEstimationError> CBlockPolicyEstimator::EstimateFeeRate(int target, bool conservative) const

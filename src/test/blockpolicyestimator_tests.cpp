@@ -97,6 +97,19 @@ BOOST_AUTO_TEST_CASE(BlockPolicyEstimates)
         }
     }
 
+    // A looser target cannot raise a quote; conservative quotes keep an economical floor.
+    CAmount previous_economical{MAX_MONEY}, previous_conservative{MAX_MONEY};
+    for (int target = 2; target <= 48; ++target) {
+        const auto economical = feeEst.estimateSmartFee(target, nullptr, false).GetFeePerK();
+        const auto conservative = feeEst.estimateSmartFee(target, nullptr, true).GetFeePerK();
+        BOOST_CHECK_GT(economical, 0);
+        BOOST_CHECK_LE(economical, previous_economical);
+        BOOST_CHECK_GE(conservative, economical);
+        BOOST_CHECK_LE(conservative, previous_conservative);
+        previous_economical = economical;
+        previous_conservative = conservative;
+    }
+
     std::vector<CAmount> origFeeEst;
     // Highest feerate is 10*baseRate and gets in all blocks,
     // second highest feerate is 9*baseRate and gets in 9/10 blocks = 90%,
