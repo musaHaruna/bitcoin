@@ -11,12 +11,14 @@
 #include <consensus/consensus.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <policy/fees/block_chunks.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <random.h>
 #include <tinyformat.h>
 #include <util/check.h>
 #include <util/feefrac.h>
+#include <util/hasher.h>
 #include <util/log.h>
 #include <util/moneystr.h>
 #include <util/overflow.h>
@@ -52,6 +54,96 @@ bool TestLockPointValidity(CChain& active_chain, const LockPoints& lp)
 
     // LockPoints still valid
     return true;
+}
+
+static MemPoolChunkEndReason ChunkRemovalReason(MemPoolRemovalReason reason)
+{
+    switch (reason) {
+    case MemPoolRemovalReason::REPLACED: return MemPoolChunkEndReason::REPLACED;
+    case MemPoolRemovalReason::EXPIRY: return MemPoolChunkEndReason::EXPIRY;
+    case MemPoolRemovalReason::SIZELIMIT: return MemPoolChunkEndReason::EVICTION;
+    case MemPoolRemovalReason::BLOCK:
+    case MemPoolRemovalReason::CONFLICT: return MemPoolChunkEndReason::BLOCK_CHANGED;
+    case MemPoolRemovalReason::REORG: return MemPoolChunkEndReason::OBSERVATION_LOST;
+    }
+    assert(false);
+}
+
+void CTxMemPool::CommitStagedUpdate(MemPoolChunkEndReason reason, MemPoolUpdateCause cause,
+                                    std::span<const MemPoolChunk> block_chunks, bool reset)
+{
+    AssertLockHeld(cs);
+    if (!m_opts.signals || m_chunk_reorg) {
+        m_txgraph->CommitStaging();
+        return;
+    }
+    const auto [before, after] = m_txgraph->GetMainStagingDiagrams(/*full=*/reset);
+    MemPoolChunksUpdate update{
+        .old_chunks = {},
+        .new_chunks = {},
+        .observation_height = m_chunk_context
+            ? std::optional<unsigned int>{m_chunk_context->height} : std::nullopt,
+        .chainstate_is_current = m_chunk_context && m_chunk_context->chainstate_is_current,
+        .cause = cause,
+        .reset_observations = reset,
+    };
+    const auto hash = [](const TxGraph::Chunk& chunk) {
+        std::vector<Wtxid> members;
+        members.reserve(chunk.refs.size());
+        for (const auto* ref : chunk.refs) members.push_back(static_cast<const CTxMemPoolEntry&>(*ref).GetTx().GetWitnessHash());
+        return GetHashFromWitnesses(std::move(members));
+    };
+    std::map<uint256, FeeFrac> confirmed;
+    for (const auto& chunk : block_chunks) confirmed.emplace(chunk.m_chunk_hash, chunk.m_fee_rate);
+    if (!reset) for (const auto& chunk : before) {
+        const auto id = hash(chunk);
+        const auto match = confirmed.find(id);
+        update.old_chunks.emplace(id, match != confirmed.end() && match->second == chunk.feerate
+            ? MemPoolChunkEndReason::CONFIRMED : reason);
+    }
+    std::map<const TxGraph::Ref*, bool> eligible;
+    update.new_chunks.reserve(after.size());
+    for (const auto& chunk : after) {
+        const auto* first = chunk.refs.front();
+        if (!eligible.contains(first)) {
+            const auto cluster = m_txgraph->GetCluster(*first, TxGraph::Level::TOP);
+            const bool no_delta = std::ranges::all_of(cluster, [](const auto* ref) {
+                const auto& entry = static_cast<const CTxMemPoolEntry&>(*ref);
+                return entry.GetModifiedFee() == entry.GetFee();
+            });
+            for (const auto* ref : cluster) eligible.emplace(ref, no_delta);
+        }
+        bool admitted{true};
+        for (const auto* ref : chunk.refs) {
+            const auto& entry = static_cast<const CTxMemPoolEntry&>(*ref);
+            if (!m_fee_estimation_eligible.contains(entry.GetTx().GetWitnessHash())) {
+                admitted = false;
+                break;
+            }
+        }
+        update.new_chunks.emplace_back(chunk.feerate, hash(chunk), eligible.at(first) && admitted, chunk.refs.size());
+    }
+    m_txgraph->CommitStaging();
+    if (update.old_chunks.empty() && update.new_chunks.empty() && cause != MemPoolUpdateCause::BLOCK && !reset) return;
+    update.sequence = ++m_chunk_update_sequence;
+    m_opts.signals->MempoolUpdated(std::move(update));
+}
+
+void CTxMemPool::BeginChunkReorg(unsigned int height)
+{
+    AssertLockHeld(cs);
+    m_chunk_context = MemPoolObservationContext{height, false, true};
+    m_chunk_reorg = true;
+}
+
+void CTxMemPool::EndChunkReorg(MemPoolObservationContext context)
+{
+    AssertLockHeld(cs);
+    m_chunk_context = context;
+    m_chunk_reorg = false;
+    auto changeset = GetChangeSet();
+    CommitStagedUpdate(MemPoolChunkEndReason::OBSERVATION_LOST, MemPoolUpdateCause::REORG,
+                       /*block_chunks=*/{}, /*reset=*/true);
 }
 
 std::vector<CTxMemPoolEntry::CTxMemPoolEntryRef> CTxMemPool::GetChildren(const CTxMemPoolEntry& entry) const
@@ -91,6 +183,8 @@ std::vector<CTxMemPoolEntry::CTxMemPoolEntryRef> CTxMemPool::GetParents(const CT
 void CTxMemPool::UpdateTransactionsFromBlock(const std::vector<Txid>& vHashesToUpdate)
 {
     AssertLockHeld(cs);
+    Assume(!m_have_changeset);
+    auto changeset = GetChangeSet();
 
     // Iterate in reverse, so that whenever we are looking at a transaction
     // we are sure that all in-mempool descendants have already been processed.
@@ -113,6 +207,9 @@ void CTxMemPool::UpdateTransactionsFromBlock(const std::vector<Txid>& vHashesToU
     }
 
     auto txs_to_remove = m_txgraph->Trim(); // Enforce cluster size limits.
+    // Trim has already repaired staging. Neither aborting staging nor
+    // replaying the dependencies is necessary.
+    CommitStagedUpdate(MemPoolChunkEndReason::EVICTION, MemPoolUpdateCause::REORG);
     for (auto txptr : txs_to_remove) {
         const CTxMemPoolEntry& entry = *(static_cast<const CTxMemPoolEntry*>(txptr));
         removeUnchecked(mapTx.iterator_to(entry), MemPoolRemovalReason::SIZELIMIT);
@@ -206,7 +303,7 @@ void CTxMemPool::AddTransactionsUpdated(unsigned int n)
 void CTxMemPool::Apply(ChangeSet* changeset)
 {
     AssertLockHeld(cs);
-    m_txgraph->CommitStaging();
+    CommitStagedUpdate(MemPoolChunkEndReason::PACKAGE_CHANGED, MemPoolUpdateCause::TRANSACTIONS);
 
     RemoveStaged(changeset->m_to_remove, MemPoolRemovalReason::REPLACED);
 
@@ -220,9 +317,6 @@ void CTxMemPool::Apply(ChangeSet* changeset)
         txiter it = result.position;
 
         addNewTransaction(it);
-    }
-    if (!m_txgraph->DoWork(/*max_cost=*/POST_CHANGE_COST)) {
-        LogDebug(BCLog::MEMPOOL, "Mempool in non-optimal ordering after addition(s).");
     }
 }
 
@@ -262,6 +356,7 @@ void CTxMemPool::addNewTransaction(CTxMemPool::txiter newit)
 
 void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
 {
+    m_fee_estimation_eligible.erase(it->GetTx().GetWitnessHash());
     // We increment mempool sequence value no matter removal reason
     // even if not directly reported below.
     uint64_t mempool_sequence = GetAndIncrementSequence();
@@ -325,6 +420,9 @@ void CTxMemPool::removeRecursive(CTxMemPool::txiter to_remove, MemPoolRemovalRea
     AssertLockHeld(cs);
     Assume(!m_have_changeset);
     auto descendants = m_txgraph->GetDescendants(*to_remove, TxGraph::Level::MAIN);
+    auto changeset = GetChangeSet();
+    for (auto tx : descendants) changeset->StageRemoval(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*tx)));
+    CommitStagedUpdate(ChunkRemovalReason(reason), MemPoolUpdateCause::REMOVAL);
     for (auto tx: descendants) {
         removeUnchecked(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*tx)), reason);
     }
@@ -350,6 +448,9 @@ void CTxMemPool::removeRecursive(const CTransaction &origTx, MemPoolRemovalReaso
             ++iter;
         }
         auto all_removes = m_txgraph->GetDescendantsUnion(to_remove, TxGraph::Level::MAIN);
+        auto changeset = GetChangeSet();
+        for (auto ref : all_removes) changeset->StageRemoval(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref)));
+        CommitStagedUpdate(ChunkRemovalReason(reason), MemPoolUpdateCause::REMOVAL);
         for (auto ref : all_removes) {
             auto tx = mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref));
             removeUnchecked(tx, reason);
@@ -373,6 +474,9 @@ void CTxMemPool::removeForReorg(CChain& chain, std::function<bool(txiter)> check
 
     auto all_to_remove = m_txgraph->GetDescendantsUnion(to_remove, TxGraph::Level::MAIN);
 
+    auto changeset = GetChangeSet();
+    for (auto ref : all_to_remove) changeset->StageRemoval(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref)));
+    CommitStagedUpdate(MemPoolChunkEndReason::OBSERVATION_LOST, MemPoolUpdateCause::REORG);
     for (auto ref : all_to_remove) {
         auto it = mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref));
         removeUnchecked(it, MemPoolRemovalReason::REORG);
@@ -380,52 +484,55 @@ void CTxMemPool::removeForReorg(CChain& chain, std::function<bool(txiter)> check
     for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
         assert(TestLockPointValidity(chain, it->GetLockPoints()));
     }
-    if (!m_txgraph->DoWork(/*max_cost=*/POST_CHANGE_COST)) {
-        LogDebug(BCLog::MEMPOOL, "Mempool in non-optimal ordering after reorg.");
-    }
 }
 
-void CTxMemPool::removeConflicts(const CTransaction &tx)
+std::vector<RemovedMempoolTransactionInfo> CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, std::optional<MemPoolObservationContext> context,
+                                                                 std::span<const FeePerWeight> fees)
 {
-    // Remove transactions which depend on inputs of tx, recursively
-    AssertLockHeld(cs);
-    for (const CTxIn &txin : tx.vin) {
-        auto it = mapNextTx.find(txin.prevout);
-        if (it != mapNextTx.end()) {
-            const CTransaction &txConflict = it->second->GetTx();
-            if (Assume(txConflict.GetHash() != tx.GetHash()))
-            {
-                ClearPrioritisation(txConflict.GetHash());
-                removeRecursive(it->second, MemPoolRemovalReason::CONFLICT);
-            }
-        }
-    }
-}
-
-std::vector<RemovedMempoolTransactionInfo> CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx)
-{
-    // Remove confirmed txs and conflicts when a new block is connected, updating the fee logic
     AssertLockHeld(cs);
     Assume(!m_have_changeset);
-    std::vector<RemovedMempoolTransactionInfo> txs_removed_for_block;
-    if (mapTx.size() || mapNextTx.size() || mapDeltas.size()) {
-        txs_removed_for_block.reserve(vtx.size());
-        for (const auto& tx : vtx) {
-            txiter it = mapTx.find(tx->GetHash());
-            if (it != mapTx.end()) {
-                txs_removed_for_block.emplace_back(*it);
-                removeUnchecked(it, MemPoolRemovalReason::BLOCK);
-            }
-            removeConflicts(*tx);
-            ClearPrioritisation(tx->GetHash());
+    m_chunk_context = context;
+    const auto block_chunks = m_opts.signals && !m_chunk_reorg ? CalculateBlockChunks(vtx, fees) : std::vector<MemPoolChunk>{};
+    if (context) {
+        for (size_t index{0}; index < block_chunks.size(); ++index) {
+            const auto& chunk = block_chunks[index];
+            const int64_t vsize = (int64_t{chunk.m_fee_rate.size} + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+            LogDebug(BCLog::ESTIMATEFEE,
+                     "PKGFEE block_chunk height=%u index=%u fee=%d weight=%d vsize=%d members=%u hash=%s\n",
+                     context->height, index, chunk.m_fee_rate.fee, chunk.m_fee_rate.size, vsize,
+                     chunk.m_member_count, chunk.m_chunk_hash.ToString());
         }
+    }
+    auto changeset = GetChangeSet();
+    std::set<Txid> mined;
+    std::vector<RemovedMempoolTransactionInfo> removed;
+    std::vector<const TxGraph::Ref*> conflicts;
+    for (const auto& tx : vtx) {
+        if (const auto it = mapTx.find(tx->GetHash()); it != mapTx.end()) {
+            removed.emplace_back(*it);
+            mined.insert(tx->GetHash());
+            changeset->StageRemoval(it);
+        }
+        for (const auto& input : tx->vin) {
+            const auto spender = mapNextTx.find(input.prevout);
+            if (spender != mapNextTx.end() && spender->second->GetTx().GetHash() != tx->GetHash()) {
+                conflicts.push_back(&*spender->second);
+                ClearPrioritisation(spender->second->GetTx().GetHash());
+            }
+        }
+        ClearPrioritisation(tx->GetHash());
+    }
+    for (const auto* ref : m_txgraph->GetDescendantsUnion(conflicts, TxGraph::Level::MAIN)) {
+        changeset->StageRemoval(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref)));
+    }
+    // Confirmations and conflicts share one boundary, including empty blocks.
+    CommitStagedUpdate(MemPoolChunkEndReason::BLOCK_CHANGED, MemPoolUpdateCause::BLOCK, block_chunks);
+    for (const auto it : changeset->GetRemovals()) {
+        removeUnchecked(it, mined.contains(it->GetTx().GetHash()) ? MemPoolRemovalReason::BLOCK : MemPoolRemovalReason::CONFLICT);
     }
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = true;
-    if (!m_txgraph->DoWork(/*max_cost=*/POST_CHANGE_COST)) {
-        LogDebug(BCLog::MEMPOOL, "Mempool in non-optimal ordering after block.");
-    }
-    return txs_removed_for_block;
+    return removed;
 }
 
 void CTxMemPool::check(const CCoinsViewCache& active_coins_tip, int64_t spendheight) const
@@ -679,6 +786,10 @@ void CTxMemPool::PrioritiseTransaction(const Txid& hash, const CAmount& nFeeDelt
 {
     {
         LOCK(cs);
+        // This RPC does not capture fresh validation context. Retain the known
+        // height, but do not let an old freshness result authorize new samples.
+        if (m_chunk_context) m_chunk_context->chainstate_is_current = false;
+        auto changeset = GetChangeSet();
         CAmount &delta = mapDeltas[hash];
         delta = SaturatingAdd(delta, nFeeDelta);
         txiter it = mapTx.find(hash);
@@ -686,9 +797,10 @@ void CTxMemPool::PrioritiseTransaction(const Txid& hash, const CAmount& nFeeDelt
             // PrioritiseTransaction calls stack on previous ones. Set the new
             // transaction fee to be current modified fee + feedelta.
             it->UpdateModifiedFee(nFeeDelta);
-            m_txgraph->SetTransactionFee(*it, it->GetModifiedFee());
+            m_txgraph->SetTransactionFee(*it, it->GetModifiedFee(), /*staging_only=*/true);
             ++nTransactionsUpdated;
         }
+        CommitStagedUpdate(MemPoolChunkEndReason::LOCAL_POLICY, MemPoolUpdateCause::PRIORITISATION);
         if (delta == 0) {
             mapDeltas.erase(hash);
             LogInfo("PrioritiseTransaction: %s (%sin mempool) delta cleared\n", hash.ToString(), it == mapTx.end() ? "not " : "");
@@ -826,7 +938,8 @@ void CCoinsViewMemPool::Reset()
 size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
     // Estimate the overhead of mapTx to be 9 pointers (3 pointers per index) + an allocation, as no exact formula for boost::multi_index_contained is implemented.
-    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 9 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(txns_randomized) + memusage::DynamicUsage(m_unbroadcast_txids) + m_txgraph->GetMainMemoryUsage() + cachedInnerUsage;
+    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 9 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(txns_randomized) + memusage::DynamicUsage(m_unbroadcast_txids) + m_txgraph->GetMainMemoryUsage() + cachedInnerUsage
+        + memusage::DynamicUsage(m_fee_estimation_eligible);
 }
 
 void CTxMemPool::RemoveUnbroadcastTx(const Txid& txid, const bool unchecked) {
@@ -838,7 +951,8 @@ void CTxMemPool::RemoveUnbroadcastTx(const Txid& txid, const bool unchecked) {
     }
 }
 
-void CTxMemPool::RemoveStaged(setEntries &stage, MemPoolRemovalReason reason) {
+void CTxMemPool::RemoveStaged(const setEntries& stage, MemPoolRemovalReason reason)
+{
     AssertLockHeld(cs);
     for (txiter it : stage) {
         removeUnchecked(it, reason);
@@ -851,15 +965,16 @@ bool CTxMemPool::CheckPolicyLimits(const CTransactionRef& tx)
     // Use ChangeSet interface to check whether the cluster count
     // limits would be violated. Note that the changeset will be destroyed
     // when it goes out of scope.
-    auto changeset = GetChangeSet();
+        auto changeset = GetChangeSet();
     (void) changeset->StageAddition(tx, /*fee=*/0, /*time=*/0, /*entry_height=*/0, /*entry_sequence=*/0, /*spends_coinbase=*/false, /*sigops_cost=*/0, LockPoints{});
     return changeset->CheckMemPoolPolicyLimits();
 }
 
-int CTxMemPool::Expire(std::chrono::seconds time)
+int CTxMemPool::Expire(std::chrono::seconds time, std::optional<MemPoolObservationContext> context)
 {
     AssertLockHeld(cs);
     Assume(!m_have_changeset);
+    if (context) m_chunk_context = context;
     indexed_transaction_set::index<entry_time>::type::iterator it = mapTx.get<entry_time>().begin();
     setEntries toremove;
     while (it != mapTx.get<entry_time>().end() && it->GetTime() < time) {
@@ -870,6 +985,9 @@ int CTxMemPool::Expire(std::chrono::seconds time)
     for (txiter removeit : toremove) {
         CalculateDescendants(removeit, stage);
     }
+    auto changeset = GetChangeSet();
+    for (auto it : stage) changeset->StageRemoval(it);
+    CommitStagedUpdate(MemPoolChunkEndReason::EXPIRY, MemPoolUpdateCause::REMOVAL);
     RemoveStaged(stage, MemPoolRemovalReason::EXPIRY);
     return stage.size();
 }
@@ -906,9 +1024,11 @@ void CTxMemPool::trackPackageRemoved(const CFeeRate& rate) {
     }
 }
 
-void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining) {
+void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining,
+                           std::optional<MemPoolObservationContext> context) {
     AssertLockHeld(cs);
     Assume(!m_have_changeset);
+    if (context) m_chunk_context = context;
 
     unsigned nTxnRemoved = 0;
     CFeeRate maxFeeRateRemoved(0);
@@ -940,6 +1060,9 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
         for (auto ref : worst_chunk) {
             stage.insert(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref)));
         }
+        auto changeset = GetChangeSet();
+        for (auto e : stage) changeset->StageRemoval(e);
+        CommitStagedUpdate(MemPoolChunkEndReason::EVICTION, MemPoolUpdateCause::REMOVAL);
         for (auto e : stage) {
             removeUnchecked(e, MemPoolRemovalReason::SIZELIMIT);
         }
@@ -1047,7 +1170,14 @@ util::Result<std::pair<std::vector<FeeFrac>, std::vector<FeeFrac>>> CTxMemPool::
         return util::Error{Untranslated("cluster size limit exceeded")};
     }
 
-    return m_pool->m_txgraph->GetMainStagingDiagrams();
+    const auto [before, after] = m_pool->m_txgraph->GetMainStagingDiagrams();
+    const auto rates = [](const auto& chunks) {
+        std::vector<FeeFrac> result;
+        result.reserve(chunks.size());
+        for (const auto& chunk : chunks) result.push_back(chunk.feerate);
+        return result;
+    };
+    return std::make_pair(rates(before), rates(after));
 }
 
 CTxMemPool::ChangeSet::TxHandle CTxMemPool::ChangeSet::StageAddition(const CTransactionRef& tx, const CAmount fee, int64_t time, unsigned int entry_height, uint64_t entry_sequence, bool spends_coinbase, int64_t sigops_cost, LockPoints lp)
@@ -1082,11 +1212,17 @@ void CTxMemPool::ChangeSet::StageRemoval(CTxMemPool::txiter it)
     m_to_remove.insert(it);
 }
 
-void CTxMemPool::ChangeSet::Apply()
+void CTxMemPool::ChangeSet::Apply(std::optional<MemPoolObservationContext> context)
 {
     LOCK(m_pool->cs);
+    m_pool->m_chunk_context = context;
     if (!m_dependencies_processed) {
         ProcessDependencies();
+    }
+    if (m_pool->m_opts.signals && context && context->chainstate_is_current && !context->bypass_limits) {
+        for (const auto& entry : m_entry_vec) {
+            m_pool->m_fee_estimation_eligible.insert(entry->GetTx().GetWitnessHash());
+        }
     }
     m_pool->Apply(this);
     m_to_add.clear();
