@@ -2366,11 +2366,12 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck, std::vector<FeePerWeight>* tx_fees)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
 
+    if (tx_fees) tx_fees->clear();
     uint256 block_hash{block.GetHash()};
     assert(*pindex->phashBlock == block_hash);
 
@@ -2588,6 +2589,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::optional<CCheckQueueControl<CScriptCheck>> control;
     if (auto& queue = m_chainman.GetCheckQueue(); queue.HasThreads() && fScriptChecks) control.emplace(queue);
 
+    if (tx_fees) tx_fees->resize(block.vtx.size());
     std::vector<int> prevheights;
     CAmount nFees = 0;
     int nInputs = 0;
@@ -2600,9 +2602,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
         nInputs += tx.vin.size();
 
+        CAmount txfee{0};
         if (!tx.IsCoinBase())
         {
-            CAmount txfee = 0;
             TxValidationState tx_state;
             if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
@@ -2637,7 +2639,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // * legacy (always)
         // * p2sh (when P2SH enabled in flags and excludes coinbase)
         // * witness (when witness enabled in flags and excludes coinbase)
-        nSigOpsCost += GetTransactionSigOpCost(tx, view, flags);
+        const auto sigops_cost = GetTransactionSigOpCost(tx, view, flags);
+        nSigOpsCost += sigops_cost;
+        if (tx_fees && !tx.IsCoinBase()) {
+            const auto weight = GetSigOpsAdjustedWeight(GetTransactionWeight(tx), sigops_cost, ::nBytesPerSigOp);
+            if (weight > std::numeric_limits<int32_t>::max()) {
+                // An extreme local bytes-per-sigop setting must not affect block validity.
+                tx_fees->clear();
+                tx_fees = nullptr;
+            } else {
+                (*tx_fees)[i] = FeePerWeight{txfee, static_cast<int32_t>(weight)};
+            }
+        }
         if (nSigOpsCost > MAX_BLOCK_SIGOPS_COST) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-sigops", "too many sigops");
             break;
