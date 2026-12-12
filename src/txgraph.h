@@ -66,6 +66,13 @@ public:
         MAIN //!< Always refers to the main graph, whether staging is present or not.
     };
 
+    /** Aggregate fee/weight and borrowed members in linearization order.
+     * Consume references before graph changes or Ref moves/destruction. */
+    struct Chunk {
+        FeeFrac feerate;
+        std::vector<Ref*> refs;
+    };
+
     /** Virtual destructor, so inheriting is safe. */
     virtual ~TxGraph() = default;
     /** Initialize arg (which must be an empty Ref) to refer to a new transaction in this graph
@@ -98,8 +105,8 @@ public:
     virtual void AddDependency(const Ref& parent, const Ref& child) noexcept = 0;
     /** Modify the fee of the specified transaction, in both the main graph and the staging
      *  graph if it exists. Wherever the transaction does not exist (or was removed), this has no
-     *  effect. */
-    virtual void SetTransactionFee(const Ref& arg, int64_t fee) noexcept = 0;
+     *  effect. With staging_only, modify only staging, which must exist. */
+    virtual void SetTransactionFee(const Ref& arg, int64_t fee, bool staging_only = false) noexcept = 0;
 
     /** TxGraph is internally lazy, and will not compute many things until they are needed.
      *  Calling DoWork will perform some work now (controlled by max_cost) so that future operations
@@ -168,9 +175,9 @@ public:
     virtual GraphIndex CountDistinctClusters(std::span<const Ref* const>, Level level) noexcept = 0;
     /** For both main and staging (which must both exist and not be oversized), return the combined
      *  respective feerate diagrams, including chunks from all clusters, but excluding clusters
-     *  that appear identically in both. Use FeeFrac rather than FeePerWeight so CompareChunks is
-     *  usable without type-conversion. */
-    virtual std::pair<std::vector<FeeFrac>, std::vector<FeeFrac>> GetMainStagingDiagrams() noexcept = 0;
+     *  that appear identically in both unless full is true. Member references are borrowed.
+     *  Query before committing staging or destroying any removed references. */
+    virtual std::pair<std::vector<Chunk>, std::vector<Chunk>> GetMainStagingDiagrams(bool full = false) noexcept = 0;
     /** Remove transactions (including their own descendants) according to a fast but best-effort
      *  strategy such that the TxGraph's cluster and size limits are respected. Applies to staging
      *  if it exists, and to main otherwise. Returns the list of all removed transactions in

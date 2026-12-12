@@ -8,20 +8,80 @@
 #include <consensus/amount.h>
 #include <consensus/validation.h>
 #include <core_memusage.h>
+#include <kernel/mempool_removal_reason.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <primitives/transaction.h>
 #include <txgraph.h>
+#include <uint256.h>
+#include <util/feefrac.h>
 #include <util/overflow.h>
 #include <util/time.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <vector>
 
 class CBlockIndex;
+
+/** An owned chunk description that remains usable after its mempool entries are removed. */
+struct MemPoolChunk {
+    /** Total modified fee and sigops-adjusted weight of the chunk. */
+    FeeFrac m_fee_rate;
+    /** Membership hash derived from the sorted wtxids; does not include fees or observation time. */
+    uint256 m_chunk_hash;
+
+    /** Members have suitable admission context; no member of their cluster has a local fee delta. */
+    bool m_fee_estimation_eligible{false};
+    /** Diagnostic package size; the membership hash remains the identity. */
+    uint32_t m_member_count{1};
+
+    MemPoolChunk(FeeFrac fee_rate, uint256 chunk_hash, bool eligible = false, uint32_t members = 1)
+        : m_fee_rate{fee_rate}, m_chunk_hash{chunk_hash}, m_fee_estimation_eligible{eligible}, m_member_count{members} {}
+};
+
+/** Validation context captured while the mempool change is made. */
+struct MemPoolObservationContext {
+    unsigned int height;
+    bool chainstate_is_current{false};
+    bool bypass_limits{false};
+};
+
+/** Cause of a chunk transition, independent of transaction-removal reasons. */
+enum class MemPoolUpdateCause {
+    TRANSACTIONS,
+    REMOVAL,
+    BLOCK,
+    REORG,
+    PRIORITISATION,
+    REORDERING,
+};
+
+/** Owned chunk transitions, independent of mempool entry lifetimes.
+ * Old identities can also appear in new_chunks: unchanged configurations keep
+ * their observation age. Only exact reconstructed block matches are CONFIRMED.
+ */
+struct MemPoolChunksUpdate {
+    /** Previously published identities and their ending reasons if changed or removed.
+     * An unchanged configuration in new_chunks takes precedence over its reason here. */
+    std::map<uint256, MemPoolChunkEndReason> old_chunks;
+    /** Current descriptions in affected clusters, ordered by decreasing feerate. */
+    std::vector<MemPoolChunk> new_chunks;
+    /** Height when the resulting configuration became observable; absent if unknown. */
+    std::optional<unsigned int> observation_height{std::nullopt};
+    /** New observations also require this event-level freshness check. */
+    bool chainstate_is_current{false};
+    MemPoolUpdateCause cause{MemPoolUpdateCause::TRANSACTIONS};
+    /** Reorg boundary: clear observations; new_chunks is a full replacement snapshot. */
+    bool reset_observations{false};
+    /** Monotonic publication counter, separate from transaction/ZMQ sequence numbers. */
+    uint64_t sequence{0};
+};
 
 struct LockPoints {
     // Will be set to the blockchain height and median time past

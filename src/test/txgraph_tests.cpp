@@ -432,4 +432,50 @@ BOOST_AUTO_TEST_CASE(txgraph_staging)
     graph->SanityCheck();
 }
 
+BOOST_AUTO_TEST_CASE(txgraph_staged_chunk_updates)
+{
+    auto graph = MakeTxGraph(10, 10'000, HIGH_ACCEPTABLE_COST, PointerComparator);
+    TxGraph::Ref parent, child, descendant, unrelated;
+    graph->AddTransaction(child, FeePerWeight{1900, 400});
+    graph->AddTransaction(unrelated, FeePerWeight{5000, 400});
+    graph->AddTransaction(parent, FeePerWeight{100, 400});
+    graph->AddDependency(parent, child);
+    graph->StartStaging();
+    graph->AddTransaction(descendant, FeePerWeight{200, 400});
+    graph->AddDependency(child, descendant);
+    auto [before, after] = graph->GetMainStagingDiagrams();
+    BOOST_REQUIRE_EQUAL(before.size(), 1U);
+    BOOST_REQUIRE_EQUAL(after.size(), 2U);
+    BOOST_CHECK((before[0].refs == std::vector<TxGraph::Ref*>{&parent, &child}));
+    BOOST_CHECK(after[0].refs == before[0].refs);
+    BOOST_CHECK((after[1].refs == std::vector<TxGraph::Ref*>{&descendant}));
+    BOOST_CHECK(after[0].feerate == before[0].feerate);
+    graph->CommitStaging();
+
+    graph->StartStaging();
+    graph->SetTransactionFee(unrelated, 6000, /*staging_only=*/true);
+    std::tie(before, after) = graph->GetMainStagingDiagrams();
+    BOOST_REQUIRE_EQUAL(before.size(), 1U);
+    BOOST_REQUIRE_EQUAL(after.size(), 1U);
+    BOOST_CHECK(before[0].feerate == FeeFrac(5000, 400));
+    BOOST_CHECK(after[0].feerate == FeeFrac(6000, 400));
+    graph->AbortStaging();
+    BOOST_CHECK(graph->GetIndividualFeerate(unrelated) == FeePerWeight(5000, 400));
+
+    graph->StartStaging();
+    graph->RemoveTransaction(parent);
+    std::tie(before, after) = graph->GetMainStagingDiagrams();
+    BOOST_REQUIRE_EQUAL(before.size(), 2U);
+    BOOST_REQUIRE_EQUAL(after.size(), 2U);
+    BOOST_CHECK((before[0].refs == std::vector<TxGraph::Ref*>{&parent, &child}));
+    BOOST_CHECK((after[0].refs == std::vector<TxGraph::Ref*>{&child}));
+    graph->CommitStaging();
+    graph->StartStaging();
+    std::tie(before, after) = graph->GetMainStagingDiagrams(/*full=*/true);
+    BOOST_CHECK_EQUAL(before.size(), 3U);
+    BOOST_CHECK_EQUAL(after.size(), 3U);
+    graph->AbortStaging();
+    graph->SanityCheck();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

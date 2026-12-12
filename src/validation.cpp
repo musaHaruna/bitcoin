@@ -263,18 +263,20 @@ bool CheckSequenceLocksAtTip(CBlockIndex* tip,
     return EvaluateSequenceLocks(index, {lock_points.height, lock_points.time});
 }
 
-static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache)
+static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache, MemPoolObservationContext context)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main, pool.cs)
 {
     AssertLockHeld(::cs_main);
     AssertLockHeld(pool.cs);
-    int expired = pool.Expire(GetTime<std::chrono::seconds>() - pool.m_opts.expiry);
+    // Package processing can reach this function without accepting anything.
+    // Refresh eligibility context even when no admission updated the mempool.
+    int expired = pool.Expire(GetTime<std::chrono::seconds>() - pool.m_opts.expiry, context);
     if (expired != 0) {
         LogDebug(BCLog::MEMPOOL, "Expired %i transactions from the memory pool\n", expired);
     }
 
     std::vector<COutPoint> vNoSpendsRemaining;
-    pool.TrimToSize(pool.m_opts.max_size_bytes, &vNoSpendsRemaining);
+    pool.TrimToSize(pool.m_opts.max_size_bytes, &vNoSpendsRemaining, context);
     for (const COutPoint& removed : vNoSpendsRemaining)
         coins_cache.Uncache(removed);
 }
@@ -301,6 +303,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     AssertLockHeld(cs_main);
     AssertLockHeld(m_mempool->cs);
+    m_mempool->BeginChunkReorg(static_cast<unsigned int>(Assert(m_chain.Tip())->nHeight));
     std::vector<Txid> vHashUpdate;
     {
         // disconnectpool is ordered so that the front is the most recently-confirmed
@@ -385,8 +388,13 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
-    // Re-limit mempool size, in case we added any transactions
-    LimitMempoolSize(*m_mempool, this->CoinsTip());
+    // Reconcile owned publication records before checking memory limits, so
+    // snapshots of removed transactions cannot cause unnecessary evictions.
+    m_mempool->EndChunkReorg(MemPoolObservationContext{
+        static_cast<unsigned int>(m_chain.Height()), IsCurrentForFeeEstimation(*this), false});
+    // Re-limit mempool size, in case we added any transactions.
+    LimitMempoolSize(*m_mempool, this->CoinsTip(), MemPoolObservationContext{
+        static_cast<unsigned int>(m_chain.Height()), IsCurrentForFeeEstimation(*this), false});
 }
 
 /**
@@ -1223,7 +1231,9 @@ void MemPoolAccept::FinalizeSubpackage(const ATMPArgs& args)
         );
         m_subpackage.m_replaced_transactions.push_back(it->GetSharedTx());
     }
-    m_subpackage.m_changeset->Apply();
+    m_subpackage.m_changeset->Apply(MemPoolObservationContext{
+        static_cast<unsigned int>(m_active_chainstate.m_chain.Height()),
+        IsCurrentForFeeEstimation(m_active_chainstate), args.m_bypass_limits});
     m_subpackage.m_changeset.reset();
 }
 
@@ -1264,7 +1274,9 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         // This code should be unreachable; it's here as belt-and-suspenders
         // to try to ensure we have no consensus-invalid transactions in the
         // mempool.
-        m_subpackage.m_changeset->Apply();
+        m_subpackage.m_changeset->Apply(MemPoolObservationContext{
+            static_cast<unsigned int>(m_active_chainstate.m_chain.Height()),
+            IsCurrentForFeeEstimation(m_active_chainstate), args.m_bypass_limits});
         m_subpackage.m_changeset.reset();
         return false;
     }
@@ -1384,7 +1396,8 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransactionInternal(const CTransa
 
     // Limit the mempool, if appropriate.
     if (!args.m_package_submission && !args.m_bypass_limits) {
-        LimitMempoolSize(m_pool, m_active_chainstate.CoinsTip());
+        LimitMempoolSize(m_pool, m_active_chainstate.CoinsTip(), MemPoolObservationContext{
+            static_cast<unsigned int>(m_active_chainstate.m_chain.Height()), IsCurrentForFeeEstimation(m_active_chainstate), false});
         // If mempool contents change, then the m_view cache is dirty. Given this isn't a package
         // submission, we won't be using the cache anymore, but clear it anyway for clarity.
         CleanupTemporaryCoins();
@@ -1718,7 +1731,8 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
     // Make sure we haven't exceeded max mempool size.
     // Package transactions that were submitted to mempool or already in mempool may be evicted.
     // If mempool contents change, then the m_view cache is dirty. It has already been cleared above.
-    LimitMempoolSize(m_pool, m_active_chainstate.CoinsTip());
+    LimitMempoolSize(m_pool, m_active_chainstate.CoinsTip(), MemPoolObservationContext{
+        static_cast<unsigned int>(m_active_chainstate.m_chain.Height()), IsCurrentForFeeEstimation(m_active_chainstate), false});
 
     for (const auto& tx : package) {
         const auto& wtxid = tx->GetWitnessHash();
@@ -2366,11 +2380,12 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck, std::vector<FeePerWeight>* tx_fees)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
 
+    if (tx_fees) tx_fees->clear();
     uint256 block_hash{block.GetHash()};
     assert(*pindex->phashBlock == block_hash);
 
@@ -2588,6 +2603,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::optional<CCheckQueueControl<CScriptCheck>> control;
     if (auto& queue = m_chainman.GetCheckQueue(); queue.HasThreads() && fScriptChecks) control.emplace(queue);
 
+    if (tx_fees) tx_fees->resize(block.vtx.size());
     std::vector<int> prevheights;
     CAmount nFees = 0;
     int nInputs = 0;
@@ -2600,9 +2616,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
         nInputs += tx.vin.size();
 
+        CAmount txfee{0};
         if (!tx.IsCoinBase())
         {
-            CAmount txfee = 0;
             TxValidationState tx_state;
             if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
@@ -2637,7 +2653,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // * legacy (always)
         // * p2sh (when P2SH enabled in flags and excludes coinbase)
         // * witness (when witness enabled in flags and excludes coinbase)
-        nSigOpsCost += GetTransactionSigOpCost(tx, view, flags);
+        const auto sigops_cost = GetTransactionSigOpCost(tx, view, flags);
+        nSigOpsCost += sigops_cost;
+        if (tx_fees && !tx.IsCoinBase()) {
+            const auto weight = GetSigOpsAdjustedWeight(GetTransactionWeight(tx), sigops_cost, ::nBytesPerSigOp);
+            if (weight > std::numeric_limits<int32_t>::max()) {
+                // An extreme local bytes-per-sigop setting must not affect block validity.
+                tx_fees->clear();
+                tx_fees = nullptr;
+            } else {
+                (*tx_fees)[i] = FeePerWeight{txfee, static_cast<int32_t>(weight)};
+            }
+        }
         if (nSigOpsCost > MAX_BLOCK_SIGOPS_COST) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-sigops", "too many sigops");
             break;
@@ -3058,6 +3085,9 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         return false;
     }
 
+    if (m_mempool) {
+        m_mempool->BeginChunkReorg(static_cast<unsigned int>(pindexDelete->pprev->nHeight));
+    }
     if (disconnectpool && m_mempool) {
         // Save transactions to re-add to mempool at end of reorg. If any entries are evicted for
         // exceeding memory limits, remove them and their descendants from the mempool.
@@ -3114,6 +3144,8 @@ bool Chainstate::ConnectTip(
     // Apply the block atomically to the chain state.
     const auto time_2{SteadyClock::now()};
     SteadyClock::time_point time_3;
+    std::vector<FeePerWeight> tx_fees;
+    const bool collect_fees = m_mempool && m_mempool->m_opts.signals && IsCurrentForFeeEstimation(*this);
     // When adding aggregate statistics in the future, keep in mind that
     // num_blocks_total may be zero until the ConnectBlock() call below.
     LogDebug(BCLog::BENCH, "  - Load block from disk: %.2fms\n",
@@ -3121,7 +3153,7 @@ bool Chainstate::ConnectTip(
     {
         CoinsViewOverlay& view{*m_coins_views->m_connect_block_view};
         const auto reset_guard{view.StartFetching(*block_to_connect)};
-        bool rv = ConnectBlock(*block_to_connect, state, pindexNew, view);
+        bool rv = ConnectBlock(*block_to_connect, state, pindexNew, view, /*fJustCheck=*/false, collect_fees ? &tx_fees : nullptr);
         if (m_chainman.m_options.signals) {
             m_chainman.m_options.signals->BlockChecked(block_to_connect, state);
         }
@@ -3159,7 +3191,8 @@ bool Chainstate::ConnectTip(
     // Remove conflicting transactions from the mempool.
     std::vector<RemovedMempoolTransactionInfo> txs_removed_for_block;
     if (m_mempool) {
-        txs_removed_for_block = m_mempool->removeForBlock(block_to_connect->vtx);
+        txs_removed_for_block = m_mempool->removeForBlock(block_to_connect->vtx, MemPoolObservationContext{
+            static_cast<unsigned int>(pindexNew->nHeight), IsCurrentForFeeEstimation(*this), false}, tx_fees);
         disconnectpool.removeForBlock(block_to_connect->vtx);
     }
     // Update m_chain & related variables.

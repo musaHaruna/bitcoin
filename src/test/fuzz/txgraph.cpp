@@ -798,7 +798,15 @@ FUZZ_TARGET(txgraph)
                 break;
             } else if (sims.size() == 2 && !sims[0].IsOversized() && !sims[1].IsOversized() && command-- == 0) {
                 // GetMainStagingDiagrams()
-                auto [real_main_diagram, real_staged_diagram] = real->GetMainStagingDiagrams();
+                auto [real_main_diagram, real_staged_diagram] = [&] {
+                    const auto [before, after] = real->GetMainStagingDiagrams();
+                    const auto rates = [](const auto& chunks) {
+                        std::vector<FeeFrac> result;
+                        for (const auto& chunk : chunks) result.push_back(chunk.feerate);
+                        return result;
+                    };
+                    return std::make_pair(rates(before), rates(after));
+                }();
                 auto real_sum_main = std::accumulate(real_main_diagram.begin(), real_main_diagram.end(), FeeFrac{});
                 auto real_sum_staged = std::accumulate(real_staged_diagram.begin(), real_staged_diagram.end(), FeeFrac{});
                 auto real_gain = real_sum_staged - real_sum_main;
@@ -1265,7 +1273,15 @@ FUZZ_TARGET(txgraph)
         if (sims.size() >= 2 && !sims[1].IsOversized()) {
             // When the staging graph is not oversized as well, call GetMainStagingDiagrams, and
             // fully verify the result.
-            auto [main_cmp_diagram, stage_cmp_diagram] = real->GetMainStagingDiagrams();
+            auto [main_cmp_diagram, stage_cmp_diagram] = [&] {
+                const auto [before, after] = real->GetMainStagingDiagrams();
+                const auto rates = [](const auto& chunks) {
+                    std::vector<FeeFrac> result;
+                    for (const auto& chunk : chunks) result.push_back(chunk.feerate);
+                    return result;
+                };
+                return std::make_pair(rates(before), rates(after));
+            }();
             // Check that the feerates in each diagram are monotonically decreasing.
             for (size_t i = 1; i < main_cmp_diagram.size(); ++i) {
                 assert(ByRatio{main_cmp_diagram[i]} <= ByRatio{main_cmp_diagram[i - 1]});

@@ -289,10 +289,6 @@ private:
         return TxMempoolInfo{it->GetSharedTx(), it->GetTime(), it->GetFee(), it->GetTxSize(), it->GetModifiedFee() - it->GetFee()};
     }
 
-    // Helper to remove all transactions that conflict with a given
-    // transaction (used for transactions appearing in a block).
-    void removeConflicts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs);
-
 public:
     indirectmap<COutPoint, txiter> mapNextTx GUARDED_BY(cs);
     std::map<Txid, CAmount> mapDeltas GUARDED_BY(cs);
@@ -330,7 +326,12 @@ public:
      *                                        and updates an entry's LockPoints.
      * */
     void removeForReorg(CChain& chain, std::function<bool(txiter)> filter_final_and_mature) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    std::vector<RemovedMempoolTransactionInfo> removeForBlock(const std::vector<CTransactionRef>& vtx) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    std::vector<RemovedMempoolTransactionInfo> removeForBlock(const std::vector<CTransactionRef>& vtx, std::optional<MemPoolObservationContext> context = std::nullopt,
+                                                                 std::span<const FeePerWeight> fees = {}) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** Batch reorg reconstruction into one coherent publication after dependency repair. */
+    void BeginChunkReorg(unsigned int height) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void EndChunkReorg(MemPoolObservationContext context) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** Look up wtxids in the mempool and (partially) sort by mining score.
      *
@@ -467,11 +468,14 @@ public:
     /** Remove transactions from the mempool until its dynamic size is <= sizelimit.
       *  pvNoSpendsRemaining, if set, will be populated with the list of outpoints
       *  which are not in mempool which no longer have any spends in this mempool.
+      *  Validation callers supply fresh context for any resulting chunk observations.
       */
-    void TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining = nullptr,
+                    std::optional<MemPoolObservationContext> context = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
-    /** Expire all transaction (and their dependencies) in the mempool older than time. Return the number of removed transactions. */
-    int Expire(std::chrono::seconds time) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Expire transactions (and their dependencies) older than time and return the number removed.
+     *  Validation callers supply fresh context for any resulting chunk observations. */
+    int Expire(std::chrono::seconds time, std::optional<MemPoolObservationContext> context = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /**
      * Calculate the ancestor and cluster count for the given transaction.
@@ -612,7 +616,7 @@ private:
      *  also be in the set, unless this transaction is being removed for being
      *  in a block.
      */
-    void RemoveStaged(setEntries& stage, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void RemoveStaged(const setEntries& stage, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /* Helper for the public removeRecursive() */
     void removeRecursive(txiter to_remove, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
@@ -623,11 +627,8 @@ public:
     /*
      * CTxMemPool::ChangeSet:
      *
-     * This class is used for all mempool additions and associated removals (eg
-     * due to rbf). Removals that don't need to be evaluated for acceptance,
-     * such as removing transactions that appear in a block, or due to reorg,
-     * or removals related to mempool limiting or expiry do not need to use
-     * this.
+     * Stage mempool mutations so their before/after chunks can be inspected
+     * before committing the graph or destroying transaction entries.
      *
      * Callers can interleave calls to StageAddition()/StageRemoval(), and
      * removals may be invoked in any order, but additions must be done in a
@@ -707,7 +708,7 @@ public:
         size_t GetTxCount() const { return m_entry_vec.size(); }
         const CTransaction& GetAddedTxn(size_t index) const { return m_entry_vec.at(index)->GetTx(); }
 
-        void Apply() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+        void Apply(std::optional<MemPoolObservationContext> context = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     private:
         void ProcessDependencies();
@@ -735,6 +736,15 @@ public:
     friend class CTxMemPool::ChangeSet;
 
 private:
+    std::set<Wtxid> m_fee_estimation_eligible GUARDED_BY(cs);
+    uint64_t m_chunk_update_sequence GUARDED_BY(cs){0};
+    std::optional<MemPoolObservationContext> m_chunk_context GUARDED_BY(cs);
+    bool m_chunk_reorg GUARDED_BY(cs){false};
+
+    void CommitStagedUpdate(MemPoolChunkEndReason reason, MemPoolUpdateCause cause,
+                            std::span<const MemPoolChunk> block_chunks = {},
+                            bool reset = false) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
     // Apply the given changeset to the mempool, by removing transactions in
     // the to_remove set and adding transactions in the to_add set.
     void Apply(CTxMemPool::ChangeSet* changeset) EXCLUSIVE_LOCKS_REQUIRED(cs);
